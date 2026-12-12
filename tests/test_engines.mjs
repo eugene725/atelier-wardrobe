@@ -6,6 +6,7 @@ import {
   segmentGarmentInBox,
   normalizeBox2d,
   normalizeVisionLLMOutput,
+  MAX_HD_IMAGE_DIM,
 } from '../src/vision-engine.js';
 import { STARTER_ITEMS, STARTER_OUTFITS } from '../src/starter-data.js';
 import {
@@ -17,6 +18,7 @@ import {
   askStylist,
   DEFAULT_AI_CONFIG,
   testAiConnection,
+  generateOutfitLookImage,
 } from '../src/ai-engine.js';
 import { encodeQrMatrix } from '../src/qrcode.js';
 import { parseNotionCsvAndTsv } from '../src/notion-importer.js';
@@ -708,5 +710,170 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Chaotic real-world background safely rejects unreliable full-frame cutout');
 }
 
-console.log('\nALL 21 TESTS PASSED!');
+// 22. 4K Ultra-HD Constant & GitHub Sync Outfit Look Upload / Replacement / Hydration
+{
+  assert.equal(MAX_HD_IMAGE_DIM, 3840, 'Default max HD image dimension must be 4K (3840px)');
+
+  const origFetch = globalThis.fetch;
+  const uploadedPaths = [];
+  let savedWardrobeDoc = null;
+  const imgCache = new Map();
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (!opts?.method || opts.method === 'GET') {
+      if (u.includes('contents/wardrobe.json')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              sha: 'sha_outfits_1',
+              content: Buffer.from(JSON.stringify({
+                schemaVersion: 2,
+                updatedAt: '2026-12-12T10:00:00.000Z',
+                items: [{ id: 'it_1', name: '藏青T恤', createdAt: '2026-12-12T09:00:00.000Z', updatedAt: '2026-12-12T10:00:00.000Z' }],
+                outfits: [],
+                deletedIds: {},
+              })).toString('base64'),
+            };
+          },
+        };
+      }
+      return { ok: false, status: 404, async json() { return {}; } };
+    }
+    const body = JSON.parse(opts.body);
+    if (u.includes('contents/images/outfits/')) {
+      const p = u.split('contents/')[1].split('?')[0];
+      uploadedPaths.push(p);
+      return { ok: true, status: 201, async json() { return { content: { sha: 'sha_img' } }; } };
+    }
+    if (u.includes('contents/wardrobe.json')) {
+      savedWardrobeDoc = JSON.parse(Buffer.from(body.content, 'base64').toString('utf8'));
+      return { ok: true, status: 200, async json() { return { content: { sha: 'sha_outfits_2' } }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  try {
+    const syncCfg = { enabled: true, owner: 'eugene725', repo: 'atelier-wardrobe-data', branch: 'main', token: 'demo_pat' };
+    const lookDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+    const res1 = await syncWithGitHub(
+      {
+        items: [{ id: 'it_1', name: '藏青T恤', createdAt: '2026-12-12T09:00:00.000Z', updatedAt: '2026-12-12T10:00:00.000Z' }],
+        outfits: [{
+          id: 'out_look_1',
+          name: '极简都市Look',
+          itemIds: ['it_1'],
+          imageDataUrl: lookDataUrl,
+          aiGeneratedLook: true,
+          createdAt: '2026-12-12T11:00:00.000Z',
+          updatedAt: '2026-12-12T11:00:00.000Z',
+        }],
+        deletedIds: {},
+      },
+      syncCfg,
+      { get: async (k) => imgCache.get(k), set: async (k, v) => imgCache.set(k, v) }
+    );
+    assert.equal(uploadedPaths[0], 'images/outfits/out_look_1.jpg');
+    assert.equal(savedWardrobeDoc.outfits[0].imagePath, 'images/outfits/out_look_1.jpg');
+    assert.equal(savedWardrobeDoc.outfits[0].imageDataUrl, undefined, 'Base64 must be stripped from cloud wardrobe.json');
+    assert.equal(res1.merged.outfits[0].imageDataUrl, lookDataUrl, 'Local merged outfit must stay hydrated');
+
+    // Replacement with imageDirty must upload to a fresh versioned path to bust cross-device cache
+    const lookDataUrl2 = 'data:image/png;base64,iVBORw0KGgo=';
+    await syncWithGitHub(
+      {
+        items: [{ id: 'it_1', name: '藏青T恤', createdAt: '2026-12-12T09:00:00.000Z', updatedAt: '2026-12-12T10:00:00.000Z' }],
+        outfits: [{
+          id: 'out_look_1',
+          name: '极简都市Look',
+          itemIds: ['it_1'],
+          imagePath: 'images/outfits/out_look_1.jpg',
+          imageDataUrl: lookDataUrl2,
+          imageDirty: true,
+          createdAt: '2026-12-12T11:00:00.000Z',
+          updatedAt: '2026-12-12T12:00:00.000Z',
+        }],
+        deletedIds: {},
+      },
+      syncCfg,
+      { get: async (k) => imgCache.get(k), set: async (k, v) => imgCache.set(k, v) }
+    );
+    assert.ok(uploadedPaths[1].startsWith('images/outfits/out_look_1_') && uploadedPaths[1].endsWith('.png'), 'Dirty replacement must write versioned path');
+    assert.equal(savedWardrobeDoc.outfits[0].imageDirty, undefined, 'imageDirty flag must be stripped from cloud wardrobe.json');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log('PASS: 4K constant & GitHub outfit Look sync, versioned replacement & hydration');
+}
+
+// 23. Gemini AI Lookbook Generator Request Shape & Automatic Model Fallback
+{
+  const origFetch = globalThis.fetch;
+  const calledUrls = [];
+  let lastReqBody = null;
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    calledUrls.push(u);
+    if (u.includes('/models?')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            models: [
+              { name: 'models/gemini-2.5-flash-image', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.5-flash-image-preview', supportedGenerationMethods: ['generateContent'] },
+            ],
+          };
+        },
+      };
+    }
+    lastReqBody = JSON.parse(opts.body);
+    // Simulate first model returning 404 so generator falls back to the second image model
+    if (u.includes('gemini-2.5-flash-image:generateContent')) {
+      return { ok: false, status: 404, async json() { return { error: { message: 'Model not found' } }; } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          candidates: [{
+            content: {
+              parts: [
+                { text: 'Minimalist menswear lookbook generated' },
+                { inlineData: { mimeType: 'image/jpeg', data: '/9j/4AAQSkZJRgABAQ==' } },
+              ],
+            },
+          }],
+        };
+      },
+    };
+  };
+
+  try {
+    const out = await generateOutfitLookImage(
+      { name: '藏青T恤浅蓝牛仔清爽日常Look', style: '极简通勤', occasion: '周末漫步' },
+      [
+        { name: '藏青短袖T恤', category: '上装', subCategory: 'T恤', color: { name: '藏青' }, fabric: '纯棉', imageDataUrl: 'data:image/jpeg;base64,AAAA' },
+        { name: '浅蓝直筒牛仔裤', category: '下装', subCategory: '牛仔裤', color: { name: '浅蓝' }, fabric: '丹宁', imageDataUrl: 'data:image/png;base64,BBBB' },
+      ],
+      { enabled: true, provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AQ.demo_key' }
+    );
+    assert.equal(out.ok, true);
+    assert.equal(out.model, 'gemini-2.5-flash-image-preview', 'Should fall back to next available image model');
+    assert.ok(out.dataUrl.startsWith('data:image/jpeg;base64,'), 'Should return valid image data URL');
+    assert.deepEqual(lastReqBody.generationConfig.responseModalities, ['IMAGE', 'TEXT']);
+    const inlineParts = lastReqBody.contents[0].parts.filter(p => p.inline_data);
+    assert.equal(inlineParts.length, 2, 'Should attach garment reference images');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log('PASS: Gemini AI Lookbook generator attaches garment references & handles model fallback');
+}
+
+console.log('\nALL 23 TESTS PASSED!');
 

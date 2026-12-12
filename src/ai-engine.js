@@ -1069,3 +1069,176 @@ export async function askStylist(query, wardrobe, outfits, apiConfig = null) {
     aiError,
   };
 }
+
+const GEMINI_IMAGE_MODEL_FALLBACKS = [
+  'gemini-2.5-flash-image',
+  'gemini-2.5-flash-image-preview',
+  'gemini-2.0-flash-exp-image-generation',
+  'gemini-3-pro-image-preview',
+];
+
+let cachedImageModelsKey = '';
+let cachedImageModelsList = [];
+
+export async function listGeminiImageModels(apiConfig) {
+  const apiKey = (apiConfig?.apiKey || '').trim();
+  if (!apiKey) return [];
+  const cacheKey = `${apiKey.slice(0, 12)}|${apiConfig?.baseUrl || ''}`;
+  if (cachedImageModelsKey === cacheKey && cachedImageModelsList.length > 0) {
+    return cachedImageModelsList;
+  }
+  const root = normalizeGeminiRoot(apiConfig?.baseUrl);
+  try {
+    const res = await fetch(`${root}/models?pageSize=100`, {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const rows = Array.isArray(json?.models) ? json.models : [];
+    const found = rows
+      .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map(m => String(m.name || '').replace(/^models\//i, ''))
+      .filter(id => /image/i.test(id) && !/imagen/i.test(id));
+    cachedImageModelsKey = cacheKey;
+    cachedImageModelsList = found;
+    return found;
+  } catch {
+    return [];
+  }
+}
+
+function downscaleDataUrlForPrompt(dataUrl, maxDim = 640) {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return Promise.resolve(dataUrl);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      if (scale >= 0.98) {
+        resolve(dataUrl);
+        return;
+      }
+      const c = document.createElement('canvas');
+      c.width = Math.max(48, Math.round(w * scale));
+      c.height = Math.max(48, Math.round(h * scale));
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/jpeg', 0.84));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+function extractGeminiGeneratedImage(json) {
+  const candidates = Array.isArray(json?.candidates) ? json.candidates : [];
+  for (const cand of candidates) {
+    const parts = cand?.content?.parts || [];
+    for (const p of parts) {
+      const inline = p?.inlineData || p?.inline_data;
+      if (inline && inline.data) {
+        const mime = inline.mimeType || inline.mime_type || 'image/png';
+        return `data:${mime};base64,${inline.data}`;
+      }
+    }
+  }
+  return '';
+}
+
+export async function generateOutfitLookImage(outfit, items, apiConfig) {
+  if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) {
+    throw new Error('请先在设置中配置并启用 Google Gemini API Key，即可一键 AI 生成搭配 Look 效果图');
+  }
+  const list = (items || []).filter(Boolean);
+  if (list.length === 0) {
+    throw new Error('该搭配暂无关联单品，请先添加至少 1 件单品');
+  }
+
+  const itemDescriptions = list.map((it, idx) => {
+    const color = it.color?.name ? `${it.color.name}` : '';
+    const fabric = it.fabric ? `，${it.fabric}` : '';
+    const sil = it.silhouette === 'oversized' ? '宽松版型' : (it.silhouette === 'slim' ? '修身版型' : '合身直筒版型');
+    return `${idx + 1}. [${it.category}] ${it.name}（${color}${fabric}，${sil}）`;
+  }).join('\n');
+
+  const prompt = `Minimalist contemporary urban menswear editorial lookbook photograph (full-body standing portrait, cropped cleanly below the chin/neck so focus stays on garment drape, proportions, and texture).
+A slender modern Asian male model wearing this exact complete outfit together (faithfully matching the colors, fabrics, cuts, and details of all attached garment reference images):
+${itemDescriptions}
+Style & mood: ${outfit?.style || '极简通勤'}, ${outfit?.occasion || '日常通勤'}, understated COS / Theory / Margaret Howell menswear lookbook aesthetic.
+Setting: Clean minimalist soft light-grey architectural studio wall and subtle matte concrete floor, natural soft daylight, crisp fabric texture, high-resolution commercial fashion photography, vertical 3:4 framing, full outfit from collar to shoes visible, no text, no logos, no watermarks.`;
+
+  const provider = apiConfig.provider || 'gemini';
+  const apiKey = apiConfig.apiKey.trim();
+
+  if (provider !== 'gemini') {
+    throw new Error('应用内 AI 生成 Look 目前支持 Google Gemini 图像模型，请在设置中切换为 Google Gemini');
+  }
+
+  // Attach up to 4 real garment photos as visual references
+  const parts = [{ text: prompt }];
+  for (const it of list.slice(0, 4)) {
+    const rawUrl = it.imageDataUrl || '';
+    if (!rawUrl.startsWith('data:image/')) continue;
+    const compact = await downscaleDataUrlForPrompt(rawUrl, 640);
+    const mimeMatch = compact.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    const b64 = compact.split(',')[1] || '';
+    if (b64) {
+      parts.push({
+        inline_data: {
+          mime_type: mimeMatch ? mimeMatch[1] : 'image/jpeg',
+          data: b64,
+        },
+      });
+    }
+  }
+
+  const discovered = await listGeminiImageModels(apiConfig);
+  const candidateModels = Array.from(new Set([
+    ...(apiConfig.imageModel ? [apiConfig.imageModel.trim().replace(/^models\//i, '')] : []),
+    ...discovered,
+    ...GEMINI_IMAGE_MODEL_FALLBACKS,
+  ])).filter(Boolean);
+
+  let lastErr = '';
+  for (const model of candidateModels) {
+    try {
+      const url = buildStylistGeminiUrl(model, apiConfig.baseUrl);
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            responseModalities: ['IMAGE', 'TEXT'],
+          },
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        lastErr = parseAiHttpError(res.status, errText, 'gemini');
+        // Try next candidate model if this model is not found or doesn't support image output
+        if (res.status === 404 || res.status === 400 || res.status === 403) continue;
+        throw new Error(lastErr);
+      }
+      const json = await res.json();
+      const dataUrl = extractGeminiGeneratedImage(json);
+      if (dataUrl) {
+        return { ok: true, dataUrl, model };
+      }
+      lastErr = `模型 ${model} 未返回图片数据`;
+    } catch (err) {
+      lastErr = err?.message || '图像生成请求失败';
+      if (/429|配额/.test(lastErr)) throw new Error(lastErr);
+    }
+  }
+
+  throw new Error(lastErr || '当前 Gemini API Key 暂未开通图像生成模型，你仍可直接手动上传实拍 Look 图');
+}
+

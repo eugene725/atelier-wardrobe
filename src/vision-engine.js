@@ -1313,74 +1313,77 @@ export function analyzeImagePixels(rgba, width, height, fileName = '') {
   };
 }
 
-// Browser helpers: load File/DataURL -> fast resize -> lazy pixel extraction -> instant garment crop
+export const MAX_HD_IMAGE_DIM = 3840; // 4K ceiling: preserves full original resolution up to 3840px without upscaling
+export const HD_JPEG_QUALITY = 0.94;
+
+// Browser helpers: load File/DataURL -> keep native source for 4K cropping + compact 768px JPEG for fast Vision LLM
 export function loadImageFileToPixels(fileOrDataUrl, options = {}) {
   const eagerAnalyze = options.eagerAnalyze !== false;
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => {
-      // Working canvas (max 960px) gives crisp garment crops while keeping decode & draw fast on mobile
-      const maxWork = 960;
-      const wScale = Math.min(1, maxWork / Math.max(img.width, img.height));
-      const ww = Math.max(64, Math.round(img.width * wScale));
-      const wh = Math.max(64, Math.round(img.height * wScale));
-      const workCanvas = document.createElement('canvas');
-      workCanvas.width = ww;
-      workCanvas.height = wh;
-      workCanvas.getContext('2d').drawImage(img, 0, 0, ww, wh);
+    let objectUrl = '';
+    const release = () => {
+      if (objectUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+        objectUrl = '';
+      }
+    };
 
-      // Compact 768px JPEG (q=0.78, ~35-55KB) dramatically speeds up mobile upload & Vision LLM latency
+    img.onload = () => {
+      const natW = img.naturalWidth || img.width;
+      const natH = img.naturalHeight || img.height;
+
+      // Compact 768px JPEG (q=0.78, ~35-55KB) ONLY for Vision LLM API speed
       const maxLlm = 768;
-      const lScale = Math.min(1, maxLlm / Math.max(ww, wh));
-      const lw = Math.max(64, Math.round(ww * lScale));
-      const lh = Math.max(64, Math.round(wh * lScale));
+      const lScale = Math.min(1, maxLlm / Math.max(natW, natH));
+      const lw = Math.max(64, Math.round(natW * lScale));
+      const lh = Math.max(64, Math.round(natH * lScale));
       const lCanvas = document.createElement('canvas');
       lCanvas.width = lw;
       lCanvas.height = lh;
       const lCtx = lCanvas.getContext('2d');
       lCtx.fillStyle = '#FFFFFF';
       lCtx.fillRect(0, 0, lw, lh);
-      lCtx.drawImage(workCanvas, 0, 0, lw, lh);
+      lCtx.drawImage(img, 0, 0, lw, lh);
       const llmImageDataUrl = lCanvas.toDataURL('image/jpeg', 0.78);
 
-      // Lazily materialize display JPEG (max 520px) and local CV pixel buffer only when actually needed
+      // Lazily materialize up-to-4K HD JPEG (never upscales smaller originals)
       let cachedDisplayCanvas = null;
       let cachedDisplayDataUrl = '';
-      const getDisplayCanvas = () => {
-        if (cachedDisplayCanvas) return cachedDisplayCanvas;
-        const maxDisplay = 520;
-        const dScale = Math.min(1, maxDisplay / Math.max(ww, wh));
-        const dw = Math.max(48, Math.round(ww * dScale));
-        const dh = Math.max(48, Math.round(wh * dScale));
+      const getDisplayCanvas = (maxDim = MAX_HD_IMAGE_DIM) => {
+        if (cachedDisplayCanvas && maxDim === MAX_HD_IMAGE_DIM) return cachedDisplayCanvas;
+        const dScale = Math.min(1, maxDim / Math.max(natW, natH));
+        const dw = Math.max(48, Math.round(natW * dScale));
+        const dh = Math.max(48, Math.round(natH * dScale));
         const dCanvas = document.createElement('canvas');
         dCanvas.width = dw;
         dCanvas.height = dh;
         const dCtx = dCanvas.getContext('2d');
         dCtx.fillStyle = '#FFFFFF';
         dCtx.fillRect(0, 0, dw, dh);
-        dCtx.drawImage(workCanvas, 0, 0, dw, dh);
-        cachedDisplayCanvas = dCanvas;
+        dCtx.drawImage(img, 0, 0, dw, dh);
+        if (maxDim === MAX_HD_IMAGE_DIM) cachedDisplayCanvas = dCanvas;
         return dCanvas;
       };
-      const getDisplayDataUrl = () => {
-        if (!cachedDisplayDataUrl) {
-          cachedDisplayDataUrl = getDisplayCanvas().toDataURL('image/jpeg', 0.86);
-        }
-        return cachedDisplayDataUrl;
+      const getDisplayDataUrl = (maxDim = MAX_HD_IMAGE_DIM) => {
+        if (maxDim === MAX_HD_IMAGE_DIM && cachedDisplayDataUrl) return cachedDisplayDataUrl;
+        const url = getDisplayCanvas(maxDim).toDataURL('image/jpeg', HD_JPEG_QUALITY);
+        if (maxDim === MAX_HD_IMAGE_DIM) cachedDisplayDataUrl = url;
+        return url;
       };
 
       let cachedAnalyze = null;
       const getAnalyzePixels = () => {
         if (cachedAnalyze) return cachedAnalyze;
         const maxAnalyze = 200;
-        const aScale = Math.min(1, maxAnalyze / Math.max(ww, wh));
-        const aw = Math.max(32, Math.round(ww * aScale));
-        const ah = Math.max(32, Math.round(wh * aScale));
+        const aScale = Math.min(1, maxAnalyze / Math.max(natW, natH));
+        const aw = Math.max(32, Math.round(natW * aScale));
+        const ah = Math.max(32, Math.round(natH * aScale));
         const aCanvas = document.createElement('canvas');
         aCanvas.width = aw;
         aCanvas.height = ah;
         const aCtx = aCanvas.getContext('2d');
-        aCtx.drawImage(workCanvas, 0, 0, aw, ah);
+        aCtx.drawImage(img, 0, 0, aw, ah);
         cachedAnalyze = {
           imageData: aCtx.getImageData(0, 0, aw, ah),
           width: aw,
@@ -1398,28 +1401,20 @@ export function loadImageFileToPixels(fileOrDataUrl, options = {}) {
         height: initialAnalyze ? initialAnalyze.height : 0,
         imageDataUrl: initialDisplayUrl,
         llmImageDataUrl,
-        workCanvas,
-        workWidth: ww,
-        workHeight: wh,
+        sourceImage: img,
+        sourceWidth: natW,
+        sourceHeight: natH,
+        workCanvas: img,
+        workWidth: natW,
+        workHeight: natH,
         getDisplayCanvas,
         getDisplayDataUrl,
         getAnalyzePixels,
+        release,
       });
     };
-    let objectUrl = '';
-    const cleanup = () => {
-      if (objectUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
-        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
-        objectUrl = '';
-      }
-    };
-    const origOnload = img.onload;
-    img.onload = () => {
-      cleanup();
-      origOnload();
-    };
     img.onerror = () => {
-      cleanup();
+      release();
       reject(new Error('无法读取该图片文件'));
     };
 
@@ -1442,6 +1437,15 @@ export function loadImageFileToPixels(fileOrDataUrl, options = {}) {
       reader.readAsDataURL(fileOrDataUrl);
     }
   });
+}
+
+export async function prepareHdPhotoDataUrl(fileOrDataUrl, maxDim = MAX_HD_IMAGE_DIM) {
+  const loaded = await loadImageFileToPixels(fileOrDataUrl, { eagerAnalyze: false });
+  try {
+    return loaded.getDisplayDataUrl(maxDim);
+  } finally {
+    if (loaded.release) loaded.release();
+  }
 }
 
 function resizeCanvasToMax(srcCanvas, maxDim = 520) {
@@ -1551,9 +1555,9 @@ function hexToRgbTuple(hex) {
   ];
 }
 
-export function buildGarmentCropDataUrl(workCanvas, box2d, maxDim = 480) {
-  const W = workCanvas.width;
-  const H = workCanvas.height;
+export function buildGarmentCropDataUrl(sourceImgOrCanvas, box2d, maxDim = MAX_HD_IMAGE_DIM) {
+  const W = sourceImgOrCanvas.naturalWidth || sourceImgOrCanvas.width;
+  const H = sourceImgOrCanvas.naturalHeight || sourceImgOrCanvas.height;
   const [ymin, xmin, ymax, xmax] = box2d;
 
   const bx0 = Math.max(0, Math.floor((xmin / 1000) * W));
@@ -1563,7 +1567,7 @@ export function buildGarmentCropDataUrl(workCanvas, box2d, maxDim = 480) {
   const bw = Math.max(16, bx1 - bx0);
   const bh = Math.max(16, by1 - by0);
 
-  // Clean tight rectangular garment crop with 7% balanced margin
+  // Clean tight rectangular garment crop with 7% balanced margin directly from native pixels
   const rPadX = Math.max(5, Math.round(bw * 0.07));
   const rPadY = Math.max(5, Math.round(bh * 0.07));
   const rx0 = Math.max(0, bx0 - rPadX);
@@ -1582,8 +1586,8 @@ export function buildGarmentCropDataUrl(workCanvas, box2d, maxDim = 480) {
   const ctx = rectCanvas.getContext('2d');
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, tw, th);
-  ctx.drawImage(workCanvas, rx0, ry0, sw, sh, 0, 0, tw, th);
-  return rectCanvas.toDataURL('image/jpeg', 0.86);
+  ctx.drawImage(sourceImgOrCanvas, rx0, ry0, sw, sh, 0, 0, tw, th);
+  return rectCanvas.toDataURL('image/jpeg', HD_JPEG_QUALITY);
 }
 
 function buildGarmentCropAndCutout(workCanvas, box2d, targetHex, category) {
@@ -2033,118 +2037,128 @@ export async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfi
   const loaded = await loadImageFileToPixels(fileOrDataUrl, { eagerAnalyze: !hasVisionLlm });
   const effectiveName = fileName || (fileOrDataUrl && fileOrDataUrl.name) || '';
 
-  const llmRes = hasVisionLlm
-    ? await analyzeWithVisionLLM(loaded.llmImageDataUrl || loaded.getDisplayDataUrl(), effectiveName, apiConfig)
-    : null;
+  try {
+    const llmRes = hasVisionLlm
+      ? await analyzeWithVisionLLM(loaded.llmImageDataUrl || loaded.getDisplayDataUrl(), effectiveName, apiConfig)
+      : null;
 
-  // Path A: Vision LLM succeeded -> instant box_2d crop-only (zero local CV & zero cutout CPU overhead!)
-  if (llmRes && llmRes.ok && Array.isArray(llmRes.items) && llmRes.items.length > 0) {
-    const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
-    const totalDetected = llmRes.items.length;
-    const isMulti = totalDetected > 1;
-    const fallbackColor = matchNamedColor(150, 150, 150);
+    // Path A: Vision LLM succeeded -> instant 4K-native box_2d crop-only (zero local CV & zero cutout CPU overhead!)
+    if (llmRes && llmRes.ok && Array.isArray(llmRes.items) && llmRes.items.length > 0) {
+      const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
+      const totalDetected = llmRes.items.length;
+      const isMulti = totalDetected > 1;
+      const fallbackColor = matchNamedColor(150, 150, 150);
+      const cropSource = loaded.sourceImage || loaded.workCanvas;
 
-    const results = llmRes.items.map((llmItem, idx) => {
-      const color = resolveLlmColor(llmItem.colorHex, llmItem.colorName, fallbackColor);
-      const shape = inferShapeFromCategory(llmItem.category, llmItem.subCategory, llmItem.name);
+      const results = llmRes.items.map((llmItem, idx) => {
+        const color = resolveLlmColor(llmItem.colorHex, llmItem.colorName, fallbackColor);
+        const shape = inferShapeFromCategory(llmItem.category, llmItem.subCategory, llmItem.name);
 
-      let itemImageDataUrl = '';
-      let croppedFromOutfit = false;
+        let itemImageDataUrl = '';
+        let croppedFromOutfit = false;
 
-      if (llmItem.box_2d && loaded.workCanvas) {
-        itemImageDataUrl = buildGarmentCropDataUrl(loaded.workCanvas, llmItem.box_2d, 480);
-        croppedFromOutfit = true;
-      } else {
-        itemImageDataUrl = loaded.getDisplayDataUrl();
-      }
+        if (llmItem.box_2d && cropSource) {
+          itemImageDataUrl = buildGarmentCropDataUrl(cropSource, llmItem.box_2d, MAX_HD_IMAGE_DIM);
+          croppedFromOutfit = true;
+        } else {
+          itemImageDataUrl = loaded.getDisplayDataUrl(MAX_HD_IMAGE_DIM);
+        }
 
-      const reasons = [];
-      if (isMulti) {
-        reasons.push(`${providerLabel} 同图拆出 ${idx + 1}/${totalDetected}`);
-      } else {
-        reasons.push(`已由 ${providerLabel} 识别`);
-      }
-      if (llmItem.reason) reasons.push(llmItem.reason);
-      reasons.push(`主色「${color.name}」(${color.family}) · ${llmItem.pattern}${llmItem.fabric ? ` · ${llmItem.fabric}` : ''}`);
-      if (croppedFromOutfit) reasons.push('已自动单品裁切');
+        const reasons = [];
+        if (isMulti) {
+          reasons.push(`${providerLabel} 同图拆出 ${idx + 1}/${totalDetected}`);
+        } else {
+          reasons.push(`已由 ${providerLabel} 识别`);
+        }
+        if (llmItem.reason) reasons.push(llmItem.reason);
+        reasons.push(`主色「${color.name}」(${color.family}) · ${llmItem.pattern}${llmItem.fabric ? ` · ${llmItem.fabric}` : ''}`);
+        if (croppedFromOutfit) reasons.push('超清单品原图裁切');
 
-      return {
-        name: llmItem.name || `${color.name}${llmItem.subCategory}`,
-        category: llmItem.category,
-        subCategory: llmItem.subCategory || llmItem.category,
-        topCandidates: buildLlmTopCandidates(llmItem.category),
-        seasons: llmItem.seasons,
-        color,
-        secondaryHex: '',
-        pattern: llmItem.pattern,
-        fabric: llmItem.fabric || (llmItem.category === '鞋履' || llmItem.category === '包袋' ? '精选牛皮/织物' : '精选面料'),
-        warmth: llmItem.warmth,
-        silhouette: llmItem.silhouette,
-        style: llmItem.style,
-        occasions: llmItem.occasions,
-        artSpec: {
-          shape,
-          color: color.hex,
-          secondary: '',
+        return {
+          name: llmItem.name || `${color.name}${llmItem.subCategory}`,
+          category: llmItem.category,
+          subCategory: llmItem.subCategory || llmItem.category,
+          topCandidates: buildLlmTopCandidates(llmItem.category),
+          seasons: llmItem.seasons,
+          color,
+          secondaryHex: '',
           pattern: llmItem.pattern,
-        },
-        confidence: 96,
-        reasons,
-        box_2d: llmItem.box_2d || null,
-        croppedFromOutfit,
-        cutoutReliable: false,
-        imageDataUrl: itemImageDataUrl,
-        cutoutDataUrl: '',
-        useCutout: false,
-        engineLabel: `${providerLabel} · 单品裁切`,
+          fabric: llmItem.fabric || (llmItem.category === '鞋履' || llmItem.category === '包袋' ? '精选牛皮/织物' : '精选面料'),
+          warmth: llmItem.warmth,
+          silhouette: llmItem.silhouette,
+          style: llmItem.style,
+          occasions: llmItem.occasions,
+          artSpec: {
+            shape,
+            color: color.hex,
+            secondary: '',
+            pattern: llmItem.pattern,
+          },
+          confidence: 96,
+          reasons,
+          box_2d: llmItem.box_2d || null,
+          croppedFromOutfit,
+          cutoutReliable: false,
+          imageDataUrl: itemImageDataUrl,
+          cutoutDataUrl: '',
+          useCutout: false,
+          engineLabel: `${providerLabel} · 超清单品裁切`,
+          llmError: '',
+        };
+      });
+
+      // Preserve the full HD Look photo (up to 4K) so uploading a Look automatically binds it to the linked Outfit!
+      const sourceImageDataUrl = (isMulti || llmRes.sceneType === 'outfit')
+        ? loaded.getDisplayDataUrl(MAX_HD_IMAGE_DIM)
+        : (loaded.imageDataUrl || '');
+
+      const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
+      return {
+        items: results,
+        sceneType: llmRes.sceneType || (isMulti ? 'outfit' : 'flatlay'),
+        outfitName: llmRes.outfitName || '',
+        sourceImageDataUrl,
+        engineLabel: `${providerLabel} · 超清单品裁切`,
         llmError: '',
+        elapsedMs,
       };
-    });
+    }
+
+    // Path B: Local pixel CV fallback (no API key or API call failed) -> lazily extract pixels only now
+    const px = loaded.imageData
+      ? { imageData: loaded.imageData, width: loaded.width, height: loaded.height }
+      : loaded.getAnalyzePixels();
+    const cvResult = analyzeImagePixels(px.imageData.data, px.width, px.height, effectiveName);
+    const displayUrl = loaded.imageDataUrl || loaded.getDisplayDataUrl(MAX_HD_IMAGE_DIM);
+
+    if (llmRes && !llmRes.ok) {
+      cvResult.reasons.unshift(`外部模型暂未生效（${llmRes.error}），已自动回退本地像素引擎`);
+    }
+
+    const singleItem = {
+      ...cvResult,
+      croppedFromOutfit: false,
+      cutoutReliable: false,
+      imageDataUrl: displayUrl,
+      cutoutDataUrl: '',
+      useCutout: false,
+      engineLabel: '内置像素视觉引擎',
+      llmError: llmRes && !llmRes.ok ? llmRes.error : '',
+    };
 
     const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
     return {
-      items: results,
-      sceneType: llmRes.sceneType || (isMulti ? 'outfit' : 'flatlay'),
-      outfitName: llmRes.outfitName || '',
-      sourceImageDataUrl: loaded.imageDataUrl || '',
-      engineLabel: `${providerLabel} · 单品裁切`,
-      llmError: '',
+      items: [singleItem],
+      sceneType: cvResult.cutoutReliable ? 'flatlay' : 'complex',
+      outfitName: '',
+      sourceImageDataUrl: displayUrl,
+      engineLabel: '内置像素视觉引擎',
+      llmError: llmRes && !llmRes.ok ? llmRes.error : '',
       elapsedMs,
     };
+  } finally {
+    if (loaded.release) loaded.release();
   }
-
-  // Path B: Local pixel CV fallback (no API key or API call failed) -> lazily extract pixels only now
-  const px = loaded.imageData
-    ? { imageData: loaded.imageData, width: loaded.width, height: loaded.height }
-    : loaded.getAnalyzePixels();
-  const cvResult = analyzeImagePixels(px.imageData.data, px.width, px.height, effectiveName);
-  const displayUrl = loaded.imageDataUrl || loaded.getDisplayDataUrl();
-
-  if (llmRes && !llmRes.ok) {
-    cvResult.reasons.unshift(`外部模型暂未生效（${llmRes.error}），已自动回退本地像素引擎`);
-  }
-
-  const singleItem = {
-    ...cvResult,
-    croppedFromOutfit: false,
-    cutoutReliable: false,
-    imageDataUrl: displayUrl,
-    cutoutDataUrl: '',
-    useCutout: false,
-    engineLabel: '内置像素视觉引擎',
-    llmError: llmRes && !llmRes.ok ? llmRes.error : '',
-  };
-
-  const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
-  return {
-    items: [singleItem],
-    sceneType: cvResult.cutoutReliable ? 'flatlay' : 'complex',
-    outfitName: '',
-    sourceImageDataUrl: displayUrl,
-    engineLabel: '内置像素视觉引擎',
-    llmError: llmRes && !llmRes.ok ? llmRes.error : '',
-    elapsedMs,
-  };
 }
 
 export async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig = null) {

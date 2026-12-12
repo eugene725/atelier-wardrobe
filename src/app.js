@@ -1,7 +1,7 @@
 import { renderGarmentDataUrl, SAMPLE_DROP_PRESETS, renderSampleDropImage } from './garment-art.js';
 import { CATEGORIES, SEASONS, COLOR_FAMILIES, STYLES, OCCASIONS, STARTER_ITEMS, STARTER_OUTFITS } from './starter-data.js';
-import { analyzeImagePixels, buildCutoutDataUrl, recognizeImageFile, recognizeImageItems, matchNamedColor } from './vision-engine.js';
-import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, DEFAULT_AI_CONFIG, GEMINI_MODEL_PRESETS, LEGACY_GEMINI_MODELS, listGeminiModels, testAiConnection } from './ai-engine.js';
+import { analyzeImagePixels, buildCutoutDataUrl, recognizeImageFile, recognizeImageItems, prepareHdPhotoDataUrl, matchNamedColor } from './vision-engine.js';
+import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, generateOutfitLookImage, DEFAULT_AI_CONFIG, GEMINI_MODEL_PRESETS, LEGACY_GEMINI_MODELS, listGeminiModels, testAiConnection } from './ai-engine.js';
 import { loadWardrobeState, saveWardrobeState, triggerBackupDownload, parseBackupFile, getCachedImage, setCachedImage } from './storage.js';
 import { renderQrToCanvas } from './qrcode.js';
 import { DEFAULT_SYNC_CONFIG, PUBLIC_APP_URL, buildPairingUrl, consumePairingHash, testGitHubConnection, fetchPrivateImageAsDataUrl, syncWithGitHub } from './github-sync.js';
@@ -139,6 +139,9 @@ const appState = {
     style: '极简通勤',
     seasons: ['春', '秋'],
     notes: '',
+    imageDataUrl: '',
+    aiGeneratedLook: false,
+    lookBusy: false,
     pickerCategory: '全部',
     pickerSeason: '四季',
   },
@@ -184,6 +187,10 @@ const appState = {
   selectedOutfitId: null,
   confirmDeleteItemId: null,
   confirmDeleteOutfitId: null,
+  outfitViewMode: {}, // outfitId -> 'look' | 'collage'
+  generatingLookIds: {}, // outfitId -> true while AI Look is generating
+  pendingLookUploadTarget: null, // { type: 'outfit', id } | { type: 'studio' }
+  lightbox: null, // { src, title }
 
   uploadModal: {
     open: false,
@@ -329,23 +336,44 @@ async function hydrateMissingCloudImages() {
     }
   };
 
-  for (const item of appState.items) {
-    if (item.imagePath && !item.imageDataUrl) {
-      const dataUrl = await fetchOne(item.imagePath);
-      if (dataUrl) {
-        item.imageDataUrl = dataUrl;
-        updatedAny = true;
-      }
-    }
-    if (item.cutoutPath && !item.cutoutDataUrl) {
-      const cutUrl = await fetchOne(item.cutoutPath);
-      if (cutUrl) {
-        item.cutoutDataUrl = cutUrl;
-        updatedAny = true;
-      }
+  const tasks = [];
+  for (const outfit of appState.outfits) {
+    if (outfit.imagePath && !outfit.imageDataUrl) {
+      tasks.push(async () => {
+        const dataUrl = await fetchOne(outfit.imagePath);
+        if (dataUrl) {
+          outfit.imageDataUrl = dataUrl;
+          updatedAny = true;
+        }
+      });
     }
   }
-  if (updatedAny) render();
+  for (const item of appState.items) {
+    if (item.imagePath && !item.imageDataUrl) {
+      tasks.push(async () => {
+        const dataUrl = await fetchOne(item.imagePath);
+        if (dataUrl) {
+          item.imageDataUrl = dataUrl;
+          updatedAny = true;
+        }
+      });
+    }
+    if (item.cutoutPath && !item.cutoutDataUrl) {
+      tasks.push(async () => {
+        const cutUrl = await fetchOne(item.cutoutPath);
+        if (cutUrl) {
+          item.cutoutDataUrl = cutUrl;
+          updatedAny = true;
+        }
+      });
+    }
+  }
+
+  // Hydrate in batches of 4 so 4K/2K Look photos appear progressively and quickly
+  for (let i = 0; i < tasks.length; i += 4) {
+    await Promise.all(tasks.slice(i, i + 4).map(fn => fn()));
+    if (updatedAny) render();
+  }
 }
 
 async function runCloudSync(manual = false) {
@@ -386,16 +414,27 @@ async function runCloudSync(manual = false) {
         { get: getCachedImage, set: setCachedImage }
       );
 
-      // Preserve in-memory cached imageDataUrl on merged items where available
-      const memImgMap = new Map(appState.items.filter(i => i.imageDataUrl).map(i => [i.id, { img: i.imageDataUrl, cut: i.cutoutDataUrl }]));
+      // Preserve in-memory cached imageDataUrl on merged items & outfits when imagePath matches
+      const memImgMap = new Map(appState.items.filter(i => i.imageDataUrl).map(i => [i.id, { path: i.imagePath || '', img: i.imageDataUrl, cut: i.cutoutDataUrl, cutPath: i.cutoutPath || '' }]));
       appState.items = res.merged.items.map(it => {
         const mem = memImgMap.get(it.id);
-        if (mem && !it.imageDataUrl) {
-          return { ...it, imageDataUrl: mem.img, cutoutDataUrl: it.cutoutDataUrl || mem.cut };
+        if (mem && !it.imageDataUrl && (!it.imagePath || !mem.path || it.imagePath === mem.path)) {
+          return {
+            ...it,
+            imageDataUrl: mem.img,
+            cutoutDataUrl: it.cutoutDataUrl || ((!it.cutoutPath || !mem.cutPath || it.cutoutPath === mem.cutPath) ? mem.cut : ''),
+          };
         }
         return it;
       });
-      appState.outfits = res.merged.outfits;
+      const memOutfitImgMap = new Map(appState.outfits.filter(o => o.imageDataUrl).map(o => [o.id, { path: o.imagePath || '', img: o.imageDataUrl }]));
+      appState.outfits = res.merged.outfits.map(o => {
+        const mem = memOutfitImgMap.get(o.id);
+        if (mem && !o.imageDataUrl && (!o.imagePath || !mem.path || o.imagePath === mem.path)) {
+          return { ...o, imageDataUrl: mem.img };
+        }
+        return o;
+      });
       appState.deletedIds = res.merged.deletedIds || {};
       appState.updatedAt = res.merged.updatedAt;
       appState.syncConfig.lastSha = res.sha || appState.syncConfig.lastSha;
@@ -614,6 +653,9 @@ function loadOutfitIntoStudio(outfitOrRec, asEdit = false) {
   appState.studio.style = outfitOrRec.style || '极简通勤';
   appState.studio.seasons = outfitOrRec.seasons?.length ? [...outfitOrRec.seasons] : ['春', '秋'];
   appState.studio.notes = outfitOrRec.notes || outfitOrRec.score?.feedback || '';
+  appState.studio.imageDataUrl = asEdit ? (outfitOrRec.imageDataUrl || '') : '';
+  appState.studio.aiGeneratedLook = asEdit ? Boolean(outfitOrRec.aiGeneratedLook) : false;
+  appState.studio.lookBusy = false;
   if (outfitOrRec.tempRange && outfitOrRec.tempRange.length === 2) {
     appState.studio.temperature = Math.round((outfitOrRec.tempRange[0] + outfitOrRec.tempRange[1]) / 2);
   }
@@ -621,6 +663,99 @@ function loadOutfitIntoStudio(outfitOrRec, asEdit = false) {
   appState.selectedOutfitId = null;
   appState.activeTab = 'studio';
   render();
+}
+
+async function handleUploadOutfitLookPhoto(file) {
+  if (!file) return;
+  const target = appState.pendingLookUploadTarget;
+  appState.pendingLookUploadTarget = null;
+  try {
+    showToast('正在保存超清搭配 Look 图…');
+    const hdDataUrl = await prepareHdPhotoDataUrl(file);
+    if (target?.type === 'studio') {
+      appState.studio.imageDataUrl = hdDataUrl;
+      appState.studio.aiGeneratedLook = false;
+      showToast('已添加超清搭配 Look 图到工作台');
+      render();
+      return;
+    }
+    const outfitId = target?.id || appState.selectedOutfitId;
+    const outfit = appState.outfits.find(o => o.id === outfitId);
+    if (!outfit) return;
+    outfit.imageDataUrl = hdDataUrl;
+    outfit.imageDirty = true;
+    outfit.aiGeneratedLook = false;
+    outfit.updatedAt = touchNow();
+    appState.outfitViewMode[outfit.id] = 'look';
+    persistState();
+    showToast(`已更新「${outfit.name}」的超清 Look 效果图`);
+    render();
+  } catch (err) {
+    showToast(err?.message || '读取搭配照片失败', 'error');
+  }
+}
+
+async function handleGenerateOutfitLook(outfitId) {
+  const outfit = appState.outfits.find(o => o.id === outfitId);
+  if (!outfit || appState.generatingLookIds[outfitId]) return;
+  const items = getOutfitItems(outfit);
+  if (!items.length) {
+    showToast('该搭配暂无关联单品，请先添加单品', 'warning');
+    return;
+  }
+  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
+    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+    return;
+  }
+  appState.generatingLookIds[outfitId] = true;
+  render();
+  showToast('正在调用 AI 生成极简都市男装 Lookbook 效果图…');
+  try {
+    const res = await generateOutfitLookImage(outfit, items, appState.apiConfig);
+    outfit.imageDataUrl = res.dataUrl;
+    outfit.imageDirty = true;
+    outfit.aiGeneratedLook = true;
+    outfit.updatedAt = touchNow();
+    appState.outfitViewMode[outfit.id] = 'look';
+    persistState();
+    showToast(`已为「${outfit.name}」生成 AI Look 效果图（${res.model}）`);
+  } catch (err) {
+    showToast(err?.message || 'AI 生成 Look 效果图失败', 'error');
+  } finally {
+    delete appState.generatingLookIds[outfitId];
+    render();
+  }
+}
+
+async function handleGenerateStudioLook() {
+  if (appState.studio.lookBusy) return;
+  const items = appState.studio.itemIds.map(id => getItemById(id)).filter(Boolean);
+  if (items.length < 2) {
+    showToast('请先在画布中挑选至少 2 件单品再生成 Look 效果图', 'warning');
+    return;
+  }
+  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
+    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+    return;
+  }
+  appState.studio.lookBusy = true;
+  render();
+  showToast('正在调用 AI 生成极简都市男装 Lookbook 效果图…');
+  try {
+    const res = await generateOutfitLookImage(
+      { name: appState.studio.name, style: appState.studio.style, occasion: appState.studio.occasion },
+      items,
+      appState.apiConfig
+    );
+    appState.studio.imageDataUrl = res.dataUrl;
+    appState.studio.aiGeneratedLook = true;
+    showToast(`AI Look 效果图已生成（${res.model}），保存搭配后将自动同步`);
+  } catch (err) {
+    showToast(err?.message || 'AI 生成 Look 效果图失败', 'error');
+  } finally {
+    appState.studio.lookBusy = false;
+    render();
+  }
 }
 
 // ---------- Filtering & Grouping ----------
@@ -937,6 +1072,7 @@ async function handleIncomingFiles(fileList) {
       const { file, res } = entry;
       const detectedItems = Array.isArray(res?.items) && res.items.length > 0 ? res.items : [];
       const groupId = uid('grp');
+      const sourceLookUrl = res?.sourceImageDataUrl || '';
       for (let i = 0; i < detectedItems.length; i++) {
         const rec = detectedItems[i];
         newDrafts.push({
@@ -946,6 +1082,7 @@ async function handleIncomingFiles(fileList) {
           sourceGroupSize: detectedItems.length,
           sourceIndex: i + 1,
           sourceOutfitName: res.outfitName || '',
+          sourceImageDataUrl: sourceLookUrl,
           ...rec,
           brand: '',
           price: '',
@@ -980,6 +1117,7 @@ async function handleSamplePresetRecognize(presetKey) {
   if (sample) {
     const res = await recognizeImageItems(sample.dataUrl, sample.fileName, appState.apiConfig);
     const groupId = uid('grp');
+    const sourceLookUrl = res?.sourceImageDataUrl || '';
     for (let i = 0; i < (res.items || []).length; i++) {
       const rec = res.items[i];
       appState.uploadModal.drafts.push({
@@ -989,6 +1127,7 @@ async function handleSamplePresetRecognize(presetKey) {
         sourceGroupSize: res.items.length,
         sourceIndex: i + 1,
         sourceOutfitName: res.outfitName || '',
+        sourceImageDataUrl: sourceLookUrl,
         ...rec,
         brand: 'Atelier Sample',
         price: '',
@@ -1038,9 +1177,17 @@ function commitUploadDrafts() {
 
     if (d.sourceGroupId) {
       if (!groupCommitted.has(d.sourceGroupId)) {
-        groupCommitted.set(d.sourceGroupId, { outfitName: d.sourceOutfitName || '', items: [] });
+        groupCommitted.set(d.sourceGroupId, {
+          outfitName: d.sourceOutfitName || '',
+          sourceImageDataUrl: d.sourceImageDataUrl || '',
+          items: [],
+        });
       }
-      groupCommitted.get(d.sourceGroupId).items.push(newItem);
+      const grpEntry = groupCommitted.get(d.sourceGroupId);
+      if (!grpEntry.sourceImageDataUrl && d.sourceImageDataUrl) {
+        grpEntry.sourceImageDataUrl = d.sourceImageDataUrl;
+      }
+      grpEntry.items.push(newItem);
     }
   }
 
@@ -1058,8 +1205,9 @@ function commitUploadDrafts() {
       const primaryStyle = grp.items[0]?.style || '日常休闲';
       const primaryOcc = grp.items[0]?.occasions?.[0] || '日常通勤';
       const fallbackName = grp.items.slice(0, 2).map(it => it.subCategory || it.name).join(' × ') + '穿搭';
+      const newOutfitId = uid('outfit');
       appState.outfits.unshift({
-        id: uid('outfit'),
+        id: newOutfitId,
         name: grp.outfitName || fallbackName,
         itemIds: grp.items.map(it => it.id),
         seasons: sharedSeasons.length ? sharedSeasons : ['春', '秋'],
@@ -1069,7 +1217,9 @@ function commitUploadDrafts() {
         rating: 5,
         wearCount: 0,
         lastWorn: '',
-        notes: '由全身穿搭照自动拆出并关联建档',
+        imageDataUrl: grp.sourceImageDataUrl || '',
+        aiGeneratedLook: false,
+        notes: grp.sourceImageDataUrl ? '由全身穿搭照自动拆出单品并关联超清 Look 原图' : '由全身穿搭照自动拆出并关联建档',
         createdAt: now,
         updatedAt: now,
       });
@@ -1079,11 +1229,11 @@ function commitUploadDrafts() {
 
   appState.uploadModal.drafts = [];
   appState.uploadModal.open = false;
-  appState.activeTab = 'items';
+  appState.activeTab = createdOutfits > 0 ? 'outfits' : 'items';
   persistState();
   showToast(
     createdOutfits > 0
-      ? `已成功入库 ${addedCount} 件单品，并同步创建 ${createdOutfits} 套关联搭配`
+      ? `已入库 ${addedCount} 件单品，并关联创建 ${createdOutfits} 套搭配（含 Look 效果图）`
       : `已成功识别并入库 ${addedCount} 件新单品`
   );
   render();
@@ -1280,20 +1430,48 @@ function renderOutfitCard(outfit) {
   const items = getOutfitItems(outfit);
   const avgTemp = outfit.tempRange ? Math.round((outfit.tempRange[0] + outfit.tempRange[1]) / 2) : 18;
   const evalRes = scoreOutfit(items, { temperature: avgTemp, occasion: outfit.occasion });
+  const hasLook = Boolean(outfit.imageDataUrl);
+  const showLook = hasLook && appState.outfitViewMode[outfit.id] !== 'collage';
+  const isGenerating = Boolean(appState.generatingLookIds[outfit.id]);
 
   return `
-    <article class="garment-card rounded-xl overflow-hidden flex flex-col">
-      <div class="relative aspect-[4/3] studio-frame cursor-pointer" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">
-        ${renderOutfitCollage(items)}
+    <article class="garment-card rounded-xl overflow-hidden flex flex-col group">
+      <div class="relative aspect-[4/5] studio-frame cursor-pointer overflow-hidden flex items-center justify-center" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">
+        ${showLook ? `
+          <img src="${uiEsc(outfit.imageDataUrl)}" alt="${uiEsc(outfit.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]" loading="lazy" />
+        ` : renderOutfitCollage(items)}
         <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-          <span class="px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--foreground)] tabular-nums">
+          <span class="px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--foreground)] tabular-nums backdrop-blur-sm">
             AI ${evalRes.total}分
           </span>
+          ${hasLook ? `
+            <span class="px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)] backdrop-blur-sm">
+              ${outfit.aiGeneratedLook ? 'AI Look' : 'Look 实拍'}
+            </span>
+          ` : ''}
         </div>
         <div class="absolute top-2.5 right-2.5">
-          <span class="px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)]">
+          <span class="px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)] backdrop-blur-sm">
             ${uiEsc(outfit.occasion || '通勤')}
           </span>
+        </div>
+        <div class="absolute inset-x-2.5 bottom-2.5 flex items-center justify-between gap-1.5">
+          ${hasLook ? `
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="查看超清大图">
+              高清大图
+            </button>
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="toggle-outfit-view" data-id="${uiEsc(outfit.id)}">
+              ${showLook ? '单品拼图' : '看 Look 图'}
+            </button>
+          ` : `
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm inline-flex items-center gap-1" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
+              ${ICONS.sparkles}
+              <span>${isGenerating ? 'AI 生成中…' : 'AI 生成 Look'}</span>
+            </button>
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
+              上传 Look
+            </button>
+          `}
         </div>
       </div>
 
@@ -1564,6 +1742,31 @@ function renderStudioView() {
               </div>
             </div>
             <input id="studio-outfit-notes" type="text" value="${uiEsc(st.notes)}" placeholder="备注穿搭心得（可选）" class="field-input text-xs" />
+
+            <!-- Studio Look Photo Section -->
+            <div class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-medium text-[var(--foreground)]">搭配 Look 效果图（最高 4K 超清）</span>
+                ${st.imageDataUrl ? `<button type="button" class="text-[11px] text-[var(--error)] hover:underline" data-action="clear-studio-photo">清除照片</button>` : ''}
+              </div>
+              ${st.imageDataUrl ? `
+                <div class="relative aspect-[4/5] max-h-48 mx-auto studio-frame rounded-lg overflow-hidden flex items-center justify-center cursor-pointer" data-action="open-lightbox" data-studio-look="1">
+                  <img src="${uiEsc(st.imageDataUrl)}" alt="搭配 Look 预览" class="w-full h-full object-contain" />
+                  <span class="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)]">${st.aiGeneratedLook ? 'AI Look' : '实拍 Look'}</span>
+                </div>
+              ` : ''}
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" class="btn-secondary justify-center !py-1.5 text-xs" data-action="trigger-studio-photo">
+                  ${ICONS.camera}
+                  <span>${st.imageDataUrl ? '更换 Look 图' : '上传 Look 图'}</span>
+                </button>
+                <button type="button" class="btn-secondary justify-center !py-1.5 text-xs" data-action="generate-studio-look" ${st.lookBusy ? 'disabled' : ''}>
+                  ${ICONS.sparkles}
+                  <span>${st.lookBusy ? 'AI 生成中…' : 'AI 生成 Look'}</span>
+                </button>
+              </div>
+            </div>
+
             <button type="button" class="btn-primary w-full py-2.5" data-action="studio-save">${st.editingOutfitId ? '保存修改到搭配库' : '保存至搭配库并建立关联'}</button>
           </div>
         </div>
@@ -2035,7 +2238,8 @@ function renderItemDrawer() {
         </div>
 
         <div class="relative aspect-[4/3] studio-frame ${item.useCutout ? 'cutout-checker' : ''} rounded-xl flex items-center justify-center p-4 overflow-hidden">
-          <img src="${uiEsc(imgSrc)}" alt="${uiEsc(item.name)}" class="max-h-full max-w-full object-contain" />
+          <img src="${uiEsc(imgSrc)}" alt="${uiEsc(item.name)}" class="max-h-full max-w-full object-contain cursor-zoom-in" data-action="open-lightbox" data-item-id="${uiEsc(item.id)}" title="点击查看高清大图" />
+          <button type="button" class="absolute bottom-2.5 left-2.5 px-2 py-1 rounded-lg text-[11px] pill-surface border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] backdrop-blur-sm" data-action="open-lightbox" data-item-id="${uiEsc(item.id)}">高清大图</button>
           ${hasCutout ? `
             <div class="absolute bottom-2.5 right-2.5 inline-flex rounded-lg border border-[var(--border)] pill-surface p-0.5">
               <button type="button" class="px-2 py-1 rounded text-xs ${item.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="toggle-item-cutout" data-id="${uiEsc(item.id)}" data-val="1">智能抠图</button>
@@ -2177,6 +2381,9 @@ function renderOutfitDrawer() {
     occasion: outfit.occasion,
     wardrobe: appState.items,
   });
+  const hasLook = Boolean(outfit.imageDataUrl);
+  const showLook = hasLook && appState.outfitViewMode[outfit.id] !== 'collage';
+  const isGenerating = Boolean(appState.generatingLookIds[outfit.id]);
 
   return `
     <div class="drawer-backdrop">
@@ -2187,8 +2394,42 @@ function renderOutfitDrawer() {
           <button type="button" class="p-1.5 rounded-lg hover:bg-[var(--content,var(--background))]" data-action="close-drawers">${ICONS.close}</button>
         </div>
 
-        <div class="aspect-[4/3] studio-frame rounded-xl overflow-hidden">
-          ${renderOutfitCollage(items)}
+        <div class="space-y-2.5">
+          ${hasLook ? `
+            <div class="flex items-center justify-between gap-2">
+              <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--content,var(--background))] p-0.5">
+                <button type="button" class="px-2.5 py-1 rounded-md text-xs transition-colors ${showLook ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}" data-action="set-outfit-view" data-id="${uiEsc(outfit.id)}" data-mode="look">
+                  ${outfit.aiGeneratedLook ? 'AI Look 效果图' : '穿搭 Look 实拍'}
+                </button>
+                <button type="button" class="px-2.5 py-1 rounded-md text-xs transition-colors ${!showLook ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}" data-action="set-outfit-view" data-id="${uiEsc(outfit.id)}" data-mode="collage">
+                  单品拼图
+                </button>
+              </div>
+              <button type="button" class="text-xs text-[var(--link)] hover:underline" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}">查看超清大图</button>
+            </div>
+          ` : ''}
+
+          <div class="relative ${showLook ? 'aspect-[3/4]' : 'aspect-[4/3]'} studio-frame rounded-xl overflow-hidden flex items-center justify-center">
+            ${showLook ? `
+              <img src="${uiEsc(outfit.imageDataUrl)}" alt="${uiEsc(outfit.name)}" class="w-full h-full object-contain cursor-zoom-in" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="点击查看超清大图" />
+            ` : renderOutfitCollage(items)}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" class="btn-secondary flex-1 justify-center !py-1.5 text-xs" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
+              ${ICONS.camera}
+              <span>${hasLook ? '更换 Look 图' : '上传 Look 实拍'}</span>
+            </button>
+            <button type="button" class="btn-secondary flex-1 justify-center !py-1.5 text-xs" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
+              ${ICONS.sparkles}
+              <span>${isGenerating ? 'AI 生成中…' : (hasLook ? 'AI 重新生成 Look' : 'AI 生成 Look')}</span>
+            </button>
+            ${hasLook ? `
+              <button type="button" class="btn-secondary !py-1.5 !px-2.5 text-xs text-[var(--error)]" data-action="remove-outfit-photo" data-id="${uiEsc(outfit.id)}" title="移除搭配 Look 图">
+                移除
+              </button>
+            ` : ''}
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -2367,10 +2608,18 @@ function renderUploadModal() {
 
             ${u.drafts.length > 0 ? (() => {
               const groupCounts = {};
+              const groupLookThumbs = {};
               for (const dr of u.drafts) {
-                if (dr.sourceGroupId) groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
+                if (dr.sourceGroupId) {
+                  groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
+                  if (dr.sourceImageDataUrl && !groupLookThumbs[dr.sourceGroupId]) {
+                    groupLookThumbs[dr.sourceGroupId] = dr.sourceImageDataUrl;
+                  }
+                }
               }
-              const multiOutfitGroupCount = Object.values(groupCounts).filter(c => c >= 2).length;
+              const multiGroupIds = Object.entries(groupCounts).filter(([, c]) => c >= 2).map(([gid]) => gid);
+              const multiOutfitGroupCount = multiGroupIds.length;
+              const previewLookUrl = multiGroupIds.map(gid => groupLookThumbs[gid]).find(Boolean) || '';
               return `
               <div class="space-y-3 pt-2 border-t border-[var(--border)]">
                 <div class="flex items-center justify-between">
@@ -2386,7 +2635,7 @@ function renderUploadModal() {
                         ${d.sourceGroupSize > 1 ? `<span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)]">同图拆出 ${d.sourceIndex}/${d.sourceGroupSize}</span>` : ''}
                       </div>
                       <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
-                        ${d.croppedFromOutfit ? '单品裁切' : '原图展示'}
+                        ${d.croppedFromOutfit ? '单品裁切（超清原像素）' : '超清原图展示'}
                       </div>
                     </div>
 
@@ -2443,9 +2692,13 @@ function renderUploadModal() {
                 `).join('')}
 
                 ${multiOutfitGroupCount > 0 ? `
-                  <label class="flex items-center gap-2 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
-                    <input type="checkbox" ${u.saveAsOutfit ? 'checked' : ''} class="accent-[var(--primary)]" data-action="toggle-upload-save-outfit" />
-                    <span>同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</span>
+                  <label class="flex items-center gap-3 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
+                    <input type="checkbox" ${u.saveAsOutfit ? 'checked' : ''} class="accent-[var(--primary)] shrink-0" data-action="toggle-upload-save-outfit" />
+                    ${previewLookUrl ? `<img src="${uiEsc(previewLookUrl)}" alt="搭配 Look 原图" class="w-10 h-12 rounded-lg object-cover border border-[var(--border)] shrink-0" />` : ''}
+                    <div class="min-w-0">
+                      <div class="font-medium">同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</div>
+                      <div class="text-[11px] text-[var(--muted-foreground)] mt-0.5">${previewLookUrl ? '自动关联上传原图作为搭配 Look 效果图（最高 4K 超清）' : '自动关联拆出的单品建档'}</div>
+                    </div>
                   </label>
                 ` : ''}
 
@@ -2843,6 +3096,22 @@ function renderToastOnly() {
   `;
 }
 
+function renderLightbox() {
+  const lb = appState.lightbox;
+  if (!lb || !lb.src) return '';
+  return `
+    <div class="fixed inset-0 z-[95] bg-black/90 backdrop-blur-sm flex flex-col items-center justify-center p-4 sm:p-8" data-action="close-lightbox">
+      <div class="w-full max-w-5xl flex items-center justify-between gap-3 pb-3 text-white">
+        <div class="text-sm font-medium truncate">${uiEsc(lb.title || '超清预览')}</div>
+        <button type="button" class="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium text-white shrink-0" data-action="close-lightbox">关闭</button>
+      </div>
+      <div class="flex-1 w-full flex items-center justify-center min-h-0" data-action="close-lightbox">
+        <img src="${uiEsc(lb.src)}" alt="${uiEsc(lb.title || '超清预览')}" class="max-h-[86vh] max-w-[95vw] object-contain rounded-xl shadow-2xl" />
+      </div>
+    </div>
+  `;
+}
+
 function render() {
   const root = document.getElementById('app');
   if (!root) return;
@@ -2952,6 +3221,7 @@ function render() {
     ${renderOutfitDrawer()}
     ${renderUploadModal()}
     ${renderSettingsModal()}
+    ${renderLightbox()}
     <div id="toast-slot"></div>
   `;
 
@@ -3225,10 +3495,106 @@ function bindEvents() {
       return;
     }
 
+    // Outfit Look photo & HD Lightbox actions
+    if (action === 'toggle-outfit-view') {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      appState.outfitViewMode[id] = appState.outfitViewMode[id] === 'collage' ? 'look' : 'collage';
+      render();
+      return;
+    }
+    if (action === 'set-outfit-view') {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      appState.outfitViewMode[id] = btn.dataset.mode === 'collage' ? 'collage' : 'look';
+      render();
+      return;
+    }
+    if (action === 'trigger-outfit-photo') {
+      e.stopPropagation();
+      appState.pendingLookUploadTarget = { type: 'outfit', id: btn.dataset.id };
+      const inp = document.getElementById('outfit-photo-input');
+      if (inp) inp.click();
+      return;
+    }
+    if (action === 'trigger-studio-photo') {
+      e.stopPropagation();
+      appState.pendingLookUploadTarget = { type: 'studio' };
+      const inp = document.getElementById('outfit-photo-input');
+      if (inp) inp.click();
+      return;
+    }
+    if (action === 'generate-outfit-look') {
+      e.stopPropagation();
+      handleGenerateOutfitLook(btn.dataset.id);
+      return;
+    }
+    if (action === 'generate-studio-look') {
+      e.stopPropagation();
+      handleGenerateStudioLook();
+      return;
+    }
+    if (action === 'remove-outfit-photo') {
+      e.stopPropagation();
+      const outfit = appState.outfits.find(o => o.id === btn.dataset.id);
+      if (!outfit) return;
+      outfit.imageDataUrl = '';
+      outfit.imagePath = '';
+      outfit.aiGeneratedLook = false;
+      delete outfit.imageDirty;
+      outfit.updatedAt = touchNow();
+      delete appState.outfitViewMode[outfit.id];
+      persistState();
+      showToast('已移除该搭配的 Look 效果图');
+      render();
+      return;
+    }
+    if (action === 'clear-studio-photo') {
+      e.stopPropagation();
+      appState.studio.imageDataUrl = '';
+      appState.studio.aiGeneratedLook = false;
+      render();
+      return;
+    }
+    if (action === 'open-lightbox') {
+      e.stopPropagation();
+      let src = '';
+      let title = '';
+      if (btn.dataset.outfitId) {
+        const outfit = appState.outfits.find(o => o.id === btn.dataset.outfitId);
+        if (outfit?.imageDataUrl) {
+          src = outfit.imageDataUrl;
+          title = `${outfit.name}${outfit.aiGeneratedLook ? ' · AI Look' : ' · Look 实拍'}`;
+        }
+      } else if (btn.dataset.itemId) {
+        const item = getItemById(btn.dataset.itemId);
+        if (item) {
+          src = getItemVisualSrc(item);
+          title = item.name;
+        }
+      } else if (btn.dataset.studioLook && appState.studio.imageDataUrl) {
+        src = appState.studio.imageDataUrl;
+        title = appState.studio.name || '搭配台 Look 预览';
+      }
+      if (src) {
+        appState.lightbox = { src, title };
+        render();
+      }
+      return;
+    }
+    if (action === 'close-lightbox') {
+      e.stopPropagation();
+      appState.lightbox = null;
+      render();
+      return;
+    }
+
     if (action === 'go-studio' || action === 'new-studio-outfit') {
       if (action === 'new-studio-outfit') {
         appState.studio.editingOutfitId = null;
         appState.studio.name = '';
+        appState.studio.imageDataUrl = '';
+        appState.studio.aiGeneratedLook = false;
       }
       appState.activeTab = 'studio';
       render();
@@ -3252,6 +3618,8 @@ function bindEvents() {
     if (action === 'studio-clear') {
       appState.studio.itemIds = [];
       appState.studio.editingOutfitId = null;
+      appState.studio.imageDataUrl = '';
+      appState.studio.aiGeneratedLook = false;
       render();
       return;
     }
@@ -3313,6 +3681,16 @@ function bindEvents() {
           target.style = appState.studio.style;
           target.tempRange = tempRange;
           target.notes = notesVal;
+          if (appState.studio.imageDataUrl !== (target.imageDataUrl || '')) {
+            target.imageDataUrl = appState.studio.imageDataUrl || '';
+            if (!target.imageDataUrl) {
+              target.imagePath = '';
+              delete target.imageDirty;
+            } else {
+              target.imageDirty = true;
+            }
+          }
+          target.aiGeneratedLook = Boolean(appState.studio.aiGeneratedLook && target.imageDataUrl);
           target.updatedAt = now;
           persistState();
           showToast(`已更新搭配「${nameVal}」`);
@@ -3333,6 +3711,8 @@ function bindEvents() {
         rating: 5,
         wearCount: 0,
         lastWorn: '',
+        imageDataUrl: appState.studio.imageDataUrl || '',
+        aiGeneratedLook: Boolean(appState.studio.aiGeneratedLook && appState.studio.imageDataUrl),
         notes: notesVal,
         createdAt: now,
         updatedAt: now,
@@ -3341,6 +3721,8 @@ function bindEvents() {
       appState.studio.editingOutfitId = null;
       appState.studio.name = '';
       appState.studio.notes = '';
+      appState.studio.imageDataUrl = '';
+      appState.studio.aiGeneratedLook = false;
       persistState();
       showToast(`已保存「${nameVal}」至搭配库`);
       appState.activeTab = 'outfits';
@@ -3765,6 +4147,10 @@ function bindEvents() {
       await handleIncomingFiles(picked);
       return;
     }
+    if (t.id === 'outfit-photo-input') {
+      await handleUploadOutfitLookPhoto(picked[0]);
+      return;
+    }
     if (t.id === 'notion-file-input') {
       await handleNotionFileImport(picked[0]);
       return;
@@ -3818,6 +4204,7 @@ function bindEvents() {
       fileHost.innerHTML = `
         <input id="modal-camera-input" type="file" accept="image/*" capture="environment" />
         <input id="modal-file-input" type="file" accept="image/*" multiple />
+        <input id="outfit-photo-input" type="file" accept="image/*" />
         <input id="notion-file-input" type="file" accept=".zip,.csv,.tsv,text/csv" />
         <input id="import-backup-input" type="file" accept=".json,application/json" />
         <input id="purchase-image-input" type="file" accept="image/*" />
@@ -3825,6 +4212,12 @@ function bindEvents() {
       document.body.appendChild(fileHost);
       fileHost.addEventListener('change', handlePersistentFileChange);
     }
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && appState.lightbox) {
+        appState.lightbox = null;
+        render();
+      }
+    });
   }
 
   root.addEventListener('change', async (e) => {

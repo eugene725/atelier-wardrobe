@@ -2945,74 +2945,77 @@ function analyzeImagePixels(rgba, width, height, fileName = '') {
   };
 }
 
-// Browser helpers: load File/DataURL -> fast resize -> lazy pixel extraction -> instant garment crop
+const MAX_HD_IMAGE_DIM = 3840; // 4K ceiling: preserves full original resolution up to 3840px without upscaling
+const HD_JPEG_QUALITY = 0.94;
+
+// Browser helpers: load File/DataURL -> keep native source for 4K cropping + compact 768px JPEG for fast Vision LLM
 function loadImageFileToPixels(fileOrDataUrl, options = {}) {
   const eagerAnalyze = options.eagerAnalyze !== false;
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => {
-      // Working canvas (max 960px) gives crisp garment crops while keeping decode & draw fast on mobile
-      const maxWork = 960;
-      const wScale = Math.min(1, maxWork / Math.max(img.width, img.height));
-      const ww = Math.max(64, Math.round(img.width * wScale));
-      const wh = Math.max(64, Math.round(img.height * wScale));
-      const workCanvas = document.createElement('canvas');
-      workCanvas.width = ww;
-      workCanvas.height = wh;
-      workCanvas.getContext('2d').drawImage(img, 0, 0, ww, wh);
+    let objectUrl = '';
+    const release = () => {
+      if (objectUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+        objectUrl = '';
+      }
+    };
 
-      // Compact 768px JPEG (q=0.78, ~35-55KB) dramatically speeds up mobile upload & Vision LLM latency
+    img.onload = () => {
+      const natW = img.naturalWidth || img.width;
+      const natH = img.naturalHeight || img.height;
+
+      // Compact 768px JPEG (q=0.78, ~35-55KB) ONLY for Vision LLM API speed
       const maxLlm = 768;
-      const lScale = Math.min(1, maxLlm / Math.max(ww, wh));
-      const lw = Math.max(64, Math.round(ww * lScale));
-      const lh = Math.max(64, Math.round(wh * lScale));
+      const lScale = Math.min(1, maxLlm / Math.max(natW, natH));
+      const lw = Math.max(64, Math.round(natW * lScale));
+      const lh = Math.max(64, Math.round(natH * lScale));
       const lCanvas = document.createElement('canvas');
       lCanvas.width = lw;
       lCanvas.height = lh;
       const lCtx = lCanvas.getContext('2d');
       lCtx.fillStyle = '#FFFFFF';
       lCtx.fillRect(0, 0, lw, lh);
-      lCtx.drawImage(workCanvas, 0, 0, lw, lh);
+      lCtx.drawImage(img, 0, 0, lw, lh);
       const llmImageDataUrl = lCanvas.toDataURL('image/jpeg', 0.78);
 
-      // Lazily materialize display JPEG (max 520px) and local CV pixel buffer only when actually needed
+      // Lazily materialize up-to-4K HD JPEG (never upscales smaller originals)
       let cachedDisplayCanvas = null;
       let cachedDisplayDataUrl = '';
-      const getDisplayCanvas = () => {
-        if (cachedDisplayCanvas) return cachedDisplayCanvas;
-        const maxDisplay = 520;
-        const dScale = Math.min(1, maxDisplay / Math.max(ww, wh));
-        const dw = Math.max(48, Math.round(ww * dScale));
-        const dh = Math.max(48, Math.round(wh * dScale));
+      const getDisplayCanvas = (maxDim = MAX_HD_IMAGE_DIM) => {
+        if (cachedDisplayCanvas && maxDim === MAX_HD_IMAGE_DIM) return cachedDisplayCanvas;
+        const dScale = Math.min(1, maxDim / Math.max(natW, natH));
+        const dw = Math.max(48, Math.round(natW * dScale));
+        const dh = Math.max(48, Math.round(natH * dScale));
         const dCanvas = document.createElement('canvas');
         dCanvas.width = dw;
         dCanvas.height = dh;
         const dCtx = dCanvas.getContext('2d');
         dCtx.fillStyle = '#FFFFFF';
         dCtx.fillRect(0, 0, dw, dh);
-        dCtx.drawImage(workCanvas, 0, 0, dw, dh);
-        cachedDisplayCanvas = dCanvas;
+        dCtx.drawImage(img, 0, 0, dw, dh);
+        if (maxDim === MAX_HD_IMAGE_DIM) cachedDisplayCanvas = dCanvas;
         return dCanvas;
       };
-      const getDisplayDataUrl = () => {
-        if (!cachedDisplayDataUrl) {
-          cachedDisplayDataUrl = getDisplayCanvas().toDataURL('image/jpeg', 0.86);
-        }
-        return cachedDisplayDataUrl;
+      const getDisplayDataUrl = (maxDim = MAX_HD_IMAGE_DIM) => {
+        if (maxDim === MAX_HD_IMAGE_DIM && cachedDisplayDataUrl) return cachedDisplayDataUrl;
+        const url = getDisplayCanvas(maxDim).toDataURL('image/jpeg', HD_JPEG_QUALITY);
+        if (maxDim === MAX_HD_IMAGE_DIM) cachedDisplayDataUrl = url;
+        return url;
       };
 
       let cachedAnalyze = null;
       const getAnalyzePixels = () => {
         if (cachedAnalyze) return cachedAnalyze;
         const maxAnalyze = 200;
-        const aScale = Math.min(1, maxAnalyze / Math.max(ww, wh));
-        const aw = Math.max(32, Math.round(ww * aScale));
-        const ah = Math.max(32, Math.round(wh * aScale));
+        const aScale = Math.min(1, maxAnalyze / Math.max(natW, natH));
+        const aw = Math.max(32, Math.round(natW * aScale));
+        const ah = Math.max(32, Math.round(natH * aScale));
         const aCanvas = document.createElement('canvas');
         aCanvas.width = aw;
         aCanvas.height = ah;
         const aCtx = aCanvas.getContext('2d');
-        aCtx.drawImage(workCanvas, 0, 0, aw, ah);
+        aCtx.drawImage(img, 0, 0, aw, ah);
         cachedAnalyze = {
           imageData: aCtx.getImageData(0, 0, aw, ah),
           width: aw,
@@ -3030,28 +3033,20 @@ function loadImageFileToPixels(fileOrDataUrl, options = {}) {
         height: initialAnalyze ? initialAnalyze.height : 0,
         imageDataUrl: initialDisplayUrl,
         llmImageDataUrl,
-        workCanvas,
-        workWidth: ww,
-        workHeight: wh,
+        sourceImage: img,
+        sourceWidth: natW,
+        sourceHeight: natH,
+        workCanvas: img,
+        workWidth: natW,
+        workHeight: natH,
         getDisplayCanvas,
         getDisplayDataUrl,
         getAnalyzePixels,
+        release,
       });
     };
-    let objectUrl = '';
-    const cleanup = () => {
-      if (objectUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
-        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
-        objectUrl = '';
-      }
-    };
-    const origOnload = img.onload;
-    img.onload = () => {
-      cleanup();
-      origOnload();
-    };
     img.onerror = () => {
-      cleanup();
+      release();
       reject(new Error('无法读取该图片文件'));
     };
 
@@ -3074,6 +3069,15 @@ function loadImageFileToPixels(fileOrDataUrl, options = {}) {
       reader.readAsDataURL(fileOrDataUrl);
     }
   });
+}
+
+async function prepareHdPhotoDataUrl(fileOrDataUrl, maxDim = MAX_HD_IMAGE_DIM) {
+  const loaded = await loadImageFileToPixels(fileOrDataUrl, { eagerAnalyze: false });
+  try {
+    return loaded.getDisplayDataUrl(maxDim);
+  } finally {
+    if (loaded.release) loaded.release();
+  }
 }
 
 function resizeCanvasToMax(srcCanvas, maxDim = 520) {
@@ -3183,9 +3187,9 @@ function hexToRgbTuple(hex) {
   ];
 }
 
-function buildGarmentCropDataUrl(workCanvas, box2d, maxDim = 480) {
-  const W = workCanvas.width;
-  const H = workCanvas.height;
+function buildGarmentCropDataUrl(sourceImgOrCanvas, box2d, maxDim = MAX_HD_IMAGE_DIM) {
+  const W = sourceImgOrCanvas.naturalWidth || sourceImgOrCanvas.width;
+  const H = sourceImgOrCanvas.naturalHeight || sourceImgOrCanvas.height;
   const [ymin, xmin, ymax, xmax] = box2d;
 
   const bx0 = Math.max(0, Math.floor((xmin / 1000) * W));
@@ -3195,7 +3199,7 @@ function buildGarmentCropDataUrl(workCanvas, box2d, maxDim = 480) {
   const bw = Math.max(16, bx1 - bx0);
   const bh = Math.max(16, by1 - by0);
 
-  // Clean tight rectangular garment crop with 7% balanced margin
+  // Clean tight rectangular garment crop with 7% balanced margin directly from native pixels
   const rPadX = Math.max(5, Math.round(bw * 0.07));
   const rPadY = Math.max(5, Math.round(bh * 0.07));
   const rx0 = Math.max(0, bx0 - rPadX);
@@ -3214,8 +3218,8 @@ function buildGarmentCropDataUrl(workCanvas, box2d, maxDim = 480) {
   const ctx = rectCanvas.getContext('2d');
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, tw, th);
-  ctx.drawImage(workCanvas, rx0, ry0, sw, sh, 0, 0, tw, th);
-  return rectCanvas.toDataURL('image/jpeg', 0.86);
+  ctx.drawImage(sourceImgOrCanvas, rx0, ry0, sw, sh, 0, 0, tw, th);
+  return rectCanvas.toDataURL('image/jpeg', HD_JPEG_QUALITY);
 }
 
 function buildGarmentCropAndCutout(workCanvas, box2d, targetHex, category) {
@@ -3665,118 +3669,128 @@ async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfig = nul
   const loaded = await loadImageFileToPixels(fileOrDataUrl, { eagerAnalyze: !hasVisionLlm });
   const effectiveName = fileName || (fileOrDataUrl && fileOrDataUrl.name) || '';
 
-  const llmRes = hasVisionLlm
-    ? await analyzeWithVisionLLM(loaded.llmImageDataUrl || loaded.getDisplayDataUrl(), effectiveName, apiConfig)
-    : null;
+  try {
+    const llmRes = hasVisionLlm
+      ? await analyzeWithVisionLLM(loaded.llmImageDataUrl || loaded.getDisplayDataUrl(), effectiveName, apiConfig)
+      : null;
 
-  // Path A: Vision LLM succeeded -> instant box_2d crop-only (zero local CV & zero cutout CPU overhead!)
-  if (llmRes && llmRes.ok && Array.isArray(llmRes.items) && llmRes.items.length > 0) {
-    const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
-    const totalDetected = llmRes.items.length;
-    const isMulti = totalDetected > 1;
-    const fallbackColor = matchNamedColor(150, 150, 150);
+    // Path A: Vision LLM succeeded -> instant 4K-native box_2d crop-only (zero local CV & zero cutout CPU overhead!)
+    if (llmRes && llmRes.ok && Array.isArray(llmRes.items) && llmRes.items.length > 0) {
+      const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
+      const totalDetected = llmRes.items.length;
+      const isMulti = totalDetected > 1;
+      const fallbackColor = matchNamedColor(150, 150, 150);
+      const cropSource = loaded.sourceImage || loaded.workCanvas;
 
-    const results = llmRes.items.map((llmItem, idx) => {
-      const color = resolveLlmColor(llmItem.colorHex, llmItem.colorName, fallbackColor);
-      const shape = inferShapeFromCategory(llmItem.category, llmItem.subCategory, llmItem.name);
+      const results = llmRes.items.map((llmItem, idx) => {
+        const color = resolveLlmColor(llmItem.colorHex, llmItem.colorName, fallbackColor);
+        const shape = inferShapeFromCategory(llmItem.category, llmItem.subCategory, llmItem.name);
 
-      let itemImageDataUrl = '';
-      let croppedFromOutfit = false;
+        let itemImageDataUrl = '';
+        let croppedFromOutfit = false;
 
-      if (llmItem.box_2d && loaded.workCanvas) {
-        itemImageDataUrl = buildGarmentCropDataUrl(loaded.workCanvas, llmItem.box_2d, 480);
-        croppedFromOutfit = true;
-      } else {
-        itemImageDataUrl = loaded.getDisplayDataUrl();
-      }
+        if (llmItem.box_2d && cropSource) {
+          itemImageDataUrl = buildGarmentCropDataUrl(cropSource, llmItem.box_2d, MAX_HD_IMAGE_DIM);
+          croppedFromOutfit = true;
+        } else {
+          itemImageDataUrl = loaded.getDisplayDataUrl(MAX_HD_IMAGE_DIM);
+        }
 
-      const reasons = [];
-      if (isMulti) {
-        reasons.push(`${providerLabel} 同图拆出 ${idx + 1}/${totalDetected}`);
-      } else {
-        reasons.push(`已由 ${providerLabel} 识别`);
-      }
-      if (llmItem.reason) reasons.push(llmItem.reason);
-      reasons.push(`主色「${color.name}」(${color.family}) · ${llmItem.pattern}${llmItem.fabric ? ` · ${llmItem.fabric}` : ''}`);
-      if (croppedFromOutfit) reasons.push('已自动单品裁切');
+        const reasons = [];
+        if (isMulti) {
+          reasons.push(`${providerLabel} 同图拆出 ${idx + 1}/${totalDetected}`);
+        } else {
+          reasons.push(`已由 ${providerLabel} 识别`);
+        }
+        if (llmItem.reason) reasons.push(llmItem.reason);
+        reasons.push(`主色「${color.name}」(${color.family}) · ${llmItem.pattern}${llmItem.fabric ? ` · ${llmItem.fabric}` : ''}`);
+        if (croppedFromOutfit) reasons.push('超清单品原图裁切');
 
-      return {
-        name: llmItem.name || `${color.name}${llmItem.subCategory}`,
-        category: llmItem.category,
-        subCategory: llmItem.subCategory || llmItem.category,
-        topCandidates: buildLlmTopCandidates(llmItem.category),
-        seasons: llmItem.seasons,
-        color,
-        secondaryHex: '',
-        pattern: llmItem.pattern,
-        fabric: llmItem.fabric || (llmItem.category === '鞋履' || llmItem.category === '包袋' ? '精选牛皮/织物' : '精选面料'),
-        warmth: llmItem.warmth,
-        silhouette: llmItem.silhouette,
-        style: llmItem.style,
-        occasions: llmItem.occasions,
-        artSpec: {
-          shape,
-          color: color.hex,
-          secondary: '',
+        return {
+          name: llmItem.name || `${color.name}${llmItem.subCategory}`,
+          category: llmItem.category,
+          subCategory: llmItem.subCategory || llmItem.category,
+          topCandidates: buildLlmTopCandidates(llmItem.category),
+          seasons: llmItem.seasons,
+          color,
+          secondaryHex: '',
           pattern: llmItem.pattern,
-        },
-        confidence: 96,
-        reasons,
-        box_2d: llmItem.box_2d || null,
-        croppedFromOutfit,
-        cutoutReliable: false,
-        imageDataUrl: itemImageDataUrl,
-        cutoutDataUrl: '',
-        useCutout: false,
-        engineLabel: `${providerLabel} · 单品裁切`,
+          fabric: llmItem.fabric || (llmItem.category === '鞋履' || llmItem.category === '包袋' ? '精选牛皮/织物' : '精选面料'),
+          warmth: llmItem.warmth,
+          silhouette: llmItem.silhouette,
+          style: llmItem.style,
+          occasions: llmItem.occasions,
+          artSpec: {
+            shape,
+            color: color.hex,
+            secondary: '',
+            pattern: llmItem.pattern,
+          },
+          confidence: 96,
+          reasons,
+          box_2d: llmItem.box_2d || null,
+          croppedFromOutfit,
+          cutoutReliable: false,
+          imageDataUrl: itemImageDataUrl,
+          cutoutDataUrl: '',
+          useCutout: false,
+          engineLabel: `${providerLabel} · 超清单品裁切`,
+          llmError: '',
+        };
+      });
+
+      // Preserve the full HD Look photo (up to 4K) so uploading a Look automatically binds it to the linked Outfit!
+      const sourceImageDataUrl = (isMulti || llmRes.sceneType === 'outfit')
+        ? loaded.getDisplayDataUrl(MAX_HD_IMAGE_DIM)
+        : (loaded.imageDataUrl || '');
+
+      const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
+      return {
+        items: results,
+        sceneType: llmRes.sceneType || (isMulti ? 'outfit' : 'flatlay'),
+        outfitName: llmRes.outfitName || '',
+        sourceImageDataUrl,
+        engineLabel: `${providerLabel} · 超清单品裁切`,
         llmError: '',
+        elapsedMs,
       };
-    });
+    }
+
+    // Path B: Local pixel CV fallback (no API key or API call failed) -> lazily extract pixels only now
+    const px = loaded.imageData
+      ? { imageData: loaded.imageData, width: loaded.width, height: loaded.height }
+      : loaded.getAnalyzePixels();
+    const cvResult = analyzeImagePixels(px.imageData.data, px.width, px.height, effectiveName);
+    const displayUrl = loaded.imageDataUrl || loaded.getDisplayDataUrl(MAX_HD_IMAGE_DIM);
+
+    if (llmRes && !llmRes.ok) {
+      cvResult.reasons.unshift(`外部模型暂未生效（${llmRes.error}），已自动回退本地像素引擎`);
+    }
+
+    const singleItem = {
+      ...cvResult,
+      croppedFromOutfit: false,
+      cutoutReliable: false,
+      imageDataUrl: displayUrl,
+      cutoutDataUrl: '',
+      useCutout: false,
+      engineLabel: '内置像素视觉引擎',
+      llmError: llmRes && !llmRes.ok ? llmRes.error : '',
+    };
 
     const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
     return {
-      items: results,
-      sceneType: llmRes.sceneType || (isMulti ? 'outfit' : 'flatlay'),
-      outfitName: llmRes.outfitName || '',
-      sourceImageDataUrl: loaded.imageDataUrl || '',
-      engineLabel: `${providerLabel} · 单品裁切`,
-      llmError: '',
+      items: [singleItem],
+      sceneType: cvResult.cutoutReliable ? 'flatlay' : 'complex',
+      outfitName: '',
+      sourceImageDataUrl: displayUrl,
+      engineLabel: '内置像素视觉引擎',
+      llmError: llmRes && !llmRes.ok ? llmRes.error : '',
       elapsedMs,
     };
+  } finally {
+    if (loaded.release) loaded.release();
   }
-
-  // Path B: Local pixel CV fallback (no API key or API call failed) -> lazily extract pixels only now
-  const px = loaded.imageData
-    ? { imageData: loaded.imageData, width: loaded.width, height: loaded.height }
-    : loaded.getAnalyzePixels();
-  const cvResult = analyzeImagePixels(px.imageData.data, px.width, px.height, effectiveName);
-  const displayUrl = loaded.imageDataUrl || loaded.getDisplayDataUrl();
-
-  if (llmRes && !llmRes.ok) {
-    cvResult.reasons.unshift(`外部模型暂未生效（${llmRes.error}），已自动回退本地像素引擎`);
-  }
-
-  const singleItem = {
-    ...cvResult,
-    croppedFromOutfit: false,
-    cutoutReliable: false,
-    imageDataUrl: displayUrl,
-    cutoutDataUrl: '',
-    useCutout: false,
-    engineLabel: '内置像素视觉引擎',
-    llmError: llmRes && !llmRes.ok ? llmRes.error : '',
-  };
-
-  const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
-  return {
-    items: [singleItem],
-    sceneType: cvResult.cutoutReliable ? 'flatlay' : 'complex',
-    outfitName: '',
-    sourceImageDataUrl: displayUrl,
-    engineLabel: '内置像素视觉引擎',
-    llmError: llmRes && !llmRes.ok ? llmRes.error : '',
-    elapsedMs,
-  };
 }
 
 async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig = null) {
@@ -4867,6 +4881,179 @@ async function askStylist(query, wardrobe, outfits, apiConfig = null) {
   };
 }
 
+const GEMINI_IMAGE_MODEL_FALLBACKS = [
+  'gemini-2.5-flash-image',
+  'gemini-2.5-flash-image-preview',
+  'gemini-2.0-flash-exp-image-generation',
+  'gemini-3-pro-image-preview',
+];
+
+let cachedImageModelsKey = '';
+let cachedImageModelsList = [];
+
+async function listGeminiImageModels(apiConfig) {
+  const apiKey = (apiConfig?.apiKey || '').trim();
+  if (!apiKey) return [];
+  const cacheKey = `${apiKey.slice(0, 12)}|${apiConfig?.baseUrl || ''}`;
+  if (cachedImageModelsKey === cacheKey && cachedImageModelsList.length > 0) {
+    return cachedImageModelsList;
+  }
+  const root = normalizeGeminiRoot(apiConfig?.baseUrl);
+  try {
+    const res = await fetch(`${root}/models?pageSize=100`, {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const rows = Array.isArray(json?.models) ? json.models : [];
+    const found = rows
+      .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map(m => String(m.name || '').replace(/^models\//i, ''))
+      .filter(id => /image/i.test(id) && !/imagen/i.test(id));
+    cachedImageModelsKey = cacheKey;
+    cachedImageModelsList = found;
+    return found;
+  } catch {
+    return [];
+  }
+}
+
+function downscaleDataUrlForPrompt(dataUrl, maxDim = 640) {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return Promise.resolve(dataUrl);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      if (scale >= 0.98) {
+        resolve(dataUrl);
+        return;
+      }
+      const c = document.createElement('canvas');
+      c.width = Math.max(48, Math.round(w * scale));
+      c.height = Math.max(48, Math.round(h * scale));
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/jpeg', 0.84));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+function extractGeminiGeneratedImage(json) {
+  const candidates = Array.isArray(json?.candidates) ? json.candidates : [];
+  for (const cand of candidates) {
+    const parts = cand?.content?.parts || [];
+    for (const p of parts) {
+      const inline = p?.inlineData || p?.inline_data;
+      if (inline && inline.data) {
+        const mime = inline.mimeType || inline.mime_type || 'image/png';
+        return `data:${mime};base64,${inline.data}`;
+      }
+    }
+  }
+  return '';
+}
+
+async function generateOutfitLookImage(outfit, items, apiConfig) {
+  if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) {
+    throw new Error('请先在设置中配置并启用 Google Gemini API Key，即可一键 AI 生成搭配 Look 效果图');
+  }
+  const list = (items || []).filter(Boolean);
+  if (list.length === 0) {
+    throw new Error('该搭配暂无关联单品，请先添加至少 1 件单品');
+  }
+
+  const itemDescriptions = list.map((it, idx) => {
+    const color = it.color?.name ? `${it.color.name}` : '';
+    const fabric = it.fabric ? `，${it.fabric}` : '';
+    const sil = it.silhouette === 'oversized' ? '宽松版型' : (it.silhouette === 'slim' ? '修身版型' : '合身直筒版型');
+    return `${idx + 1}. [${it.category}] ${it.name}（${color}${fabric}，${sil}）`;
+  }).join('\n');
+
+  const prompt = `Minimalist contemporary urban menswear editorial lookbook photograph (full-body standing portrait, cropped cleanly below the chin/neck so focus stays on garment drape, proportions, and texture).
+A slender modern Asian male model wearing this exact complete outfit together (faithfully matching the colors, fabrics, cuts, and details of all attached garment reference images):
+${itemDescriptions}
+Style & mood: ${outfit?.style || '极简通勤'}, ${outfit?.occasion || '日常通勤'}, understated COS / Theory / Margaret Howell menswear lookbook aesthetic.
+Setting: Clean minimalist soft light-grey architectural studio wall and subtle matte concrete floor, natural soft daylight, crisp fabric texture, high-resolution commercial fashion photography, vertical 3:4 framing, full outfit from collar to shoes visible, no text, no logos, no watermarks.`;
+
+  const provider = apiConfig.provider || 'gemini';
+  const apiKey = apiConfig.apiKey.trim();
+
+  if (provider !== 'gemini') {
+    throw new Error('应用内 AI 生成 Look 目前支持 Google Gemini 图像模型，请在设置中切换为 Google Gemini');
+  }
+
+  // Attach up to 4 real garment photos as visual references
+  const parts = [{ text: prompt }];
+  for (const it of list.slice(0, 4)) {
+    const rawUrl = it.imageDataUrl || '';
+    if (!rawUrl.startsWith('data:image/')) continue;
+    const compact = await downscaleDataUrlForPrompt(rawUrl, 640);
+    const mimeMatch = compact.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    const b64 = compact.split(',')[1] || '';
+    if (b64) {
+      parts.push({
+        inline_data: {
+          mime_type: mimeMatch ? mimeMatch[1] : 'image/jpeg',
+          data: b64,
+        },
+      });
+    }
+  }
+
+  const discovered = await listGeminiImageModels(apiConfig);
+  const candidateModels = Array.from(new Set([
+    ...(apiConfig.imageModel ? [apiConfig.imageModel.trim().replace(/^models\//i, '')] : []),
+    ...discovered,
+    ...GEMINI_IMAGE_MODEL_FALLBACKS,
+  ])).filter(Boolean);
+
+  let lastErr = '';
+  for (const model of candidateModels) {
+    try {
+      const url = buildStylistGeminiUrl(model, apiConfig.baseUrl);
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            responseModalities: ['IMAGE', 'TEXT'],
+          },
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        lastErr = parseAiHttpError(res.status, errText, 'gemini');
+        // Try next candidate model if this model is not found or doesn't support image output
+        if (res.status === 404 || res.status === 400 || res.status === 403) continue;
+        throw new Error(lastErr);
+      }
+      const json = await res.json();
+      const dataUrl = extractGeminiGeneratedImage(json);
+      if (dataUrl) {
+        return { ok: true, dataUrl, model };
+      }
+      lastErr = `模型 ${model} 未返回图片数据`;
+    } catch (err) {
+      lastErr = err?.message || '图像生成请求失败';
+      if (/429|配额/.test(lastErr)) throw new Error(lastErr);
+    }
+  }
+
+  throw new Error(lastErr || '当前 Gemini API Key 暂未开通图像生成模型，你仍可直接手动上传实拍 Look 图');
+}
+
+
 
 // --- storage.js ---
 // Sandbox-safe persistence (IndexedDB v2 with image_cache + localStorage + in-memory fallback) + JSON backup helpers
@@ -5728,18 +5915,34 @@ async function putRemoteFileWithRetry(syncConfig, filePath, base64Content, messa
   return lastRes;
 }
 
+function guessMimeFromPath(imagePath) {
+  const lower = String(imagePath || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+function guessExtFromDataUrl(dataUrl) {
+  const m = String(dataUrl || '').match(/^data:image\/([a-zA-Z0-9.+-]+);base64,/);
+  const sub = (m ? m[1] : 'jpeg').toLowerCase();
+  if (sub === 'png') return 'png';
+  if (sub === 'webp') return 'webp';
+  return 'jpg';
+}
+
 async function fetchPrivateImageAsDataUrl(syncConfig, imagePath) {
   if (!imagePath || !syncConfig?.token) return '';
   try {
     const file = await getRemoteFile(syncConfig, imagePath, false);
     if (!file) return '';
-    if (file.content) {
+    const mime = guessMimeFromPath(imagePath);
+    if (file.content && file.content.trim()) {
       const clean = file.content.replace(/\s+/g, '');
-      const mime = imagePath.endsWith('.png') ? 'image/png' : 'image/jpeg';
       return `data:${mime};base64,${clean}`;
     }
     if (file.git_url) {
       const res = await fetch(file.git_url, {
+        cache: 'no-store',
         headers: {
           Accept: 'application/vnd.github+json',
           Authorization: `Bearer ${syncConfig.token}`,
@@ -5749,7 +5952,6 @@ async function fetchPrivateImageAsDataUrl(syncConfig, imagePath) {
         const blobJson = await res.json();
         if (blobJson.content) {
           const clean = blobJson.content.replace(/\s+/g, '');
-          const mime = imagePath.endsWith('.png') ? 'image/png' : 'image/jpeg';
           return `data:${mime};base64,${clean}`;
         }
       }
@@ -5785,17 +5987,21 @@ async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     return { status: 'disabled', merged: localState };
   }
 
-  // 1. Upload any un-synced local item images into images/<id>.png
+  // 1a. Upload any un-synced or updated local item images into images/<id>.<ext>
   const itemsPrepared = [];
   for (const item of (localState.items || [])) {
     const copy = { ...item };
-    if (copy.imageDataUrl && !copy.imagePath) {
-      const path = `images/${copy.id}.png`;
+    if (copy.imageDataUrl && (!copy.imagePath || copy.imageDirty)) {
+      const ext = guessExtFromDataUrl(copy.imageDataUrl);
+      const path = copy.imageDirty && copy.imagePath
+        ? `images/${copy.id}_${Date.now().toString(36)}.${ext}`
+        : `images/${copy.id}.${ext}`;
       const b64 = dataUrlToBase64Body(copy.imageDataUrl);
       if (b64) {
         const upRes = await putRemoteFileWithRetry(syncConfig, path, b64, `sync: upload image ${copy.id}`);
         if (upRes && upRes.ok) {
           copy.imagePath = path;
+          delete copy.imageDirty;
           if (imageCacheOps?.set) await imageCacheOps.set(path, copy.imageDataUrl);
         }
       }
@@ -5814,18 +6020,45 @@ async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     itemsPrepared.push(copy);
   }
 
-  const stripBase64ForCloud = (items) => items.map(it => {
-    const clean = { ...it };
+  // 1b. Upload any un-synced or updated outfit Look photos into images/outfits/<id>.<ext>
+  const outfitsPrepared = [];
+  for (const outfit of (localState.outfits || [])) {
+    const copy = { ...outfit };
+    if (copy.imageDataUrl && (!copy.imagePath || copy.imageDirty)) {
+      const ext = guessExtFromDataUrl(copy.imageDataUrl);
+      const path = copy.imageDirty && copy.imagePath
+        ? `images/outfits/${copy.id}_${Date.now().toString(36)}.${ext}`
+        : `images/outfits/${copy.id}.${ext}`;
+      const b64 = dataUrlToBase64Body(copy.imageDataUrl);
+      if (b64) {
+        const upRes = await putRemoteFileWithRetry(syncConfig, path, b64, `sync: upload outfit look ${copy.id}`);
+        if (upRes && upRes.ok) {
+          copy.imagePath = path;
+          delete copy.imageDirty;
+          if (imageCacheOps?.set) await imageCacheOps.set(path, copy.imageDataUrl);
+        }
+      }
+    }
+    outfitsPrepared.push(copy);
+  }
+
+  const stripBase64ForCloud = (rows) => rows.map(row => {
+    const clean = { ...row };
     if (clean.imagePath && clean.imageDataUrl) delete clean.imageDataUrl;
     if (clean.cutoutPath && clean.cutoutDataUrl) delete clean.cutoutDataUrl;
+    delete clean.imageDirty;
     return clean;
   });
 
   const hydrateMergedItems = async (items) => Promise.all(items.map(async (it) => {
     const localMatch = itemsPrepared.find(x => x.id === it.id);
     const out = { ...it };
-    if (!out.imageDataUrl && localMatch?.imageDataUrl) out.imageDataUrl = localMatch.imageDataUrl;
-    if (!out.cutoutDataUrl && localMatch?.cutoutDataUrl) out.cutoutDataUrl = localMatch.cutoutDataUrl;
+    if (!out.imageDataUrl && localMatch?.imageDataUrl && (!out.imagePath || out.imagePath === localMatch.imagePath)) {
+      out.imageDataUrl = localMatch.imageDataUrl;
+    }
+    if (!out.cutoutDataUrl && localMatch?.cutoutDataUrl && (!out.cutoutPath || out.cutoutPath === localMatch.cutoutPath)) {
+      out.cutoutDataUrl = localMatch.cutoutDataUrl;
+    }
     if (!out.imageDataUrl && out.imagePath && imageCacheOps?.get) {
       const cached = await imageCacheOps.get(out.imagePath);
       if (cached) out.imageDataUrl = cached;
@@ -5833,6 +6066,19 @@ async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     if (!out.cutoutDataUrl && out.cutoutPath && imageCacheOps?.get) {
       const cachedC = await imageCacheOps.get(out.cutoutPath);
       if (cachedC) out.cutoutDataUrl = cachedC;
+    }
+    return out;
+  }));
+
+  const hydrateMergedOutfits = async (outfits) => Promise.all(outfits.map(async (o) => {
+    const localMatch = outfitsPrepared.find(x => x.id === o.id);
+    const out = { ...o };
+    if (!out.imageDataUrl && localMatch?.imageDataUrl && (!out.imagePath || out.imagePath === localMatch.imagePath)) {
+      out.imageDataUrl = localMatch.imageDataUrl;
+    }
+    if (!out.imageDataUrl && out.imagePath && imageCacheOps?.get) {
+      const cached = await imageCacheOps.get(out.imagePath);
+      if (cached) out.imageDataUrl = cached;
     }
     return out;
   }));
@@ -5853,22 +6099,26 @@ async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     }
 
     const merged = mergeWardrobeStates(
-      { ...localState, items: itemsPrepared },
+      { ...localState, items: itemsPrepared, outfits: outfitsPrepared },
       remoteState
     );
 
     const cloudItems = stripBase64ForCloud(merged.items);
+    const cloudOutfits = stripBase64ForCloud(merged.outfits);
     const cloudDoc = {
       schemaVersion: 2,
       updatedAt: merged.updatedAt,
       items: cloudItems,
-      outfits: merged.outfits,
+      outfits: cloudOutfits,
       deletedIds: merged.deletedIds,
     };
 
     // If cloud already matches merged state exactly, skip redundant commit to avoid unnecessary 409s
     if (remoteState && stableCloudFingerprint(remoteState) === stableCloudFingerprint(cloudDoc)) {
-      const hydratedItems = await hydrateMergedItems(merged.items);
+      const [hydratedItems, hydratedOutfits] = await Promise.all([
+        hydrateMergedItems(merged.items),
+        hydrateMergedOutfits(merged.outfits),
+      ]);
       return {
         status: 'synced',
         sha: remoteSha,
@@ -5877,6 +6127,7 @@ async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
           ...merged,
           updatedAt: remoteState.updatedAt || merged.updatedAt,
           items: hydratedItems,
+          outfits: hydratedOutfits,
         },
       };
     }
@@ -5906,7 +6157,10 @@ async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
       throw new Error(`同步到 GitHub 失败 (${putRes.status})${detail}`);
     }
     const putJson = await putRes.json();
-    const hydratedItems = await hydrateMergedItems(merged.items);
+    const [hydratedItems, hydratedOutfits] = await Promise.all([
+      hydrateMergedItems(merged.items),
+      hydrateMergedOutfits(merged.outfits),
+    ]);
 
     return {
       status: 'synced',
@@ -5915,6 +6169,7 @@ async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
       merged: {
         ...merged,
         items: hydratedItems,
+        outfits: hydratedOutfits,
       },
     };
   }
@@ -6493,6 +6748,9 @@ const appState = {
     style: '极简通勤',
     seasons: ['春', '秋'],
     notes: '',
+    imageDataUrl: '',
+    aiGeneratedLook: false,
+    lookBusy: false,
     pickerCategory: '全部',
     pickerSeason: '四季',
   },
@@ -6538,6 +6796,10 @@ const appState = {
   selectedOutfitId: null,
   confirmDeleteItemId: null,
   confirmDeleteOutfitId: null,
+  outfitViewMode: {}, // outfitId -> 'look' | 'collage'
+  generatingLookIds: {}, // outfitId -> true while AI Look is generating
+  pendingLookUploadTarget: null, // { type: 'outfit', id } | { type: 'studio' }
+  lightbox: null, // { src, title }
 
   uploadModal: {
     open: false,
@@ -6683,23 +6945,44 @@ async function hydrateMissingCloudImages() {
     }
   };
 
-  for (const item of appState.items) {
-    if (item.imagePath && !item.imageDataUrl) {
-      const dataUrl = await fetchOne(item.imagePath);
-      if (dataUrl) {
-        item.imageDataUrl = dataUrl;
-        updatedAny = true;
-      }
-    }
-    if (item.cutoutPath && !item.cutoutDataUrl) {
-      const cutUrl = await fetchOne(item.cutoutPath);
-      if (cutUrl) {
-        item.cutoutDataUrl = cutUrl;
-        updatedAny = true;
-      }
+  const tasks = [];
+  for (const outfit of appState.outfits) {
+    if (outfit.imagePath && !outfit.imageDataUrl) {
+      tasks.push(async () => {
+        const dataUrl = await fetchOne(outfit.imagePath);
+        if (dataUrl) {
+          outfit.imageDataUrl = dataUrl;
+          updatedAny = true;
+        }
+      });
     }
   }
-  if (updatedAny) render();
+  for (const item of appState.items) {
+    if (item.imagePath && !item.imageDataUrl) {
+      tasks.push(async () => {
+        const dataUrl = await fetchOne(item.imagePath);
+        if (dataUrl) {
+          item.imageDataUrl = dataUrl;
+          updatedAny = true;
+        }
+      });
+    }
+    if (item.cutoutPath && !item.cutoutDataUrl) {
+      tasks.push(async () => {
+        const cutUrl = await fetchOne(item.cutoutPath);
+        if (cutUrl) {
+          item.cutoutDataUrl = cutUrl;
+          updatedAny = true;
+        }
+      });
+    }
+  }
+
+  // Hydrate in batches of 4 so 4K/2K Look photos appear progressively and quickly
+  for (let i = 0; i < tasks.length; i += 4) {
+    await Promise.all(tasks.slice(i, i + 4).map(fn => fn()));
+    if (updatedAny) render();
+  }
 }
 
 async function runCloudSync(manual = false) {
@@ -6740,16 +7023,27 @@ async function runCloudSync(manual = false) {
         { get: getCachedImage, set: setCachedImage }
       );
 
-      // Preserve in-memory cached imageDataUrl on merged items where available
-      const memImgMap = new Map(appState.items.filter(i => i.imageDataUrl).map(i => [i.id, { img: i.imageDataUrl, cut: i.cutoutDataUrl }]));
+      // Preserve in-memory cached imageDataUrl on merged items & outfits when imagePath matches
+      const memImgMap = new Map(appState.items.filter(i => i.imageDataUrl).map(i => [i.id, { path: i.imagePath || '', img: i.imageDataUrl, cut: i.cutoutDataUrl, cutPath: i.cutoutPath || '' }]));
       appState.items = res.merged.items.map(it => {
         const mem = memImgMap.get(it.id);
-        if (mem && !it.imageDataUrl) {
-          return { ...it, imageDataUrl: mem.img, cutoutDataUrl: it.cutoutDataUrl || mem.cut };
+        if (mem && !it.imageDataUrl && (!it.imagePath || !mem.path || it.imagePath === mem.path)) {
+          return {
+            ...it,
+            imageDataUrl: mem.img,
+            cutoutDataUrl: it.cutoutDataUrl || ((!it.cutoutPath || !mem.cutPath || it.cutoutPath === mem.cutPath) ? mem.cut : ''),
+          };
         }
         return it;
       });
-      appState.outfits = res.merged.outfits;
+      const memOutfitImgMap = new Map(appState.outfits.filter(o => o.imageDataUrl).map(o => [o.id, { path: o.imagePath || '', img: o.imageDataUrl }]));
+      appState.outfits = res.merged.outfits.map(o => {
+        const mem = memOutfitImgMap.get(o.id);
+        if (mem && !o.imageDataUrl && (!o.imagePath || !mem.path || o.imagePath === mem.path)) {
+          return { ...o, imageDataUrl: mem.img };
+        }
+        return o;
+      });
       appState.deletedIds = res.merged.deletedIds || {};
       appState.updatedAt = res.merged.updatedAt;
       appState.syncConfig.lastSha = res.sha || appState.syncConfig.lastSha;
@@ -6968,6 +7262,9 @@ function loadOutfitIntoStudio(outfitOrRec, asEdit = false) {
   appState.studio.style = outfitOrRec.style || '极简通勤';
   appState.studio.seasons = outfitOrRec.seasons?.length ? [...outfitOrRec.seasons] : ['春', '秋'];
   appState.studio.notes = outfitOrRec.notes || outfitOrRec.score?.feedback || '';
+  appState.studio.imageDataUrl = asEdit ? (outfitOrRec.imageDataUrl || '') : '';
+  appState.studio.aiGeneratedLook = asEdit ? Boolean(outfitOrRec.aiGeneratedLook) : false;
+  appState.studio.lookBusy = false;
   if (outfitOrRec.tempRange && outfitOrRec.tempRange.length === 2) {
     appState.studio.temperature = Math.round((outfitOrRec.tempRange[0] + outfitOrRec.tempRange[1]) / 2);
   }
@@ -6975,6 +7272,99 @@ function loadOutfitIntoStudio(outfitOrRec, asEdit = false) {
   appState.selectedOutfitId = null;
   appState.activeTab = 'studio';
   render();
+}
+
+async function handleUploadOutfitLookPhoto(file) {
+  if (!file) return;
+  const target = appState.pendingLookUploadTarget;
+  appState.pendingLookUploadTarget = null;
+  try {
+    showToast('正在保存超清搭配 Look 图…');
+    const hdDataUrl = await prepareHdPhotoDataUrl(file);
+    if (target?.type === 'studio') {
+      appState.studio.imageDataUrl = hdDataUrl;
+      appState.studio.aiGeneratedLook = false;
+      showToast('已添加超清搭配 Look 图到工作台');
+      render();
+      return;
+    }
+    const outfitId = target?.id || appState.selectedOutfitId;
+    const outfit = appState.outfits.find(o => o.id === outfitId);
+    if (!outfit) return;
+    outfit.imageDataUrl = hdDataUrl;
+    outfit.imageDirty = true;
+    outfit.aiGeneratedLook = false;
+    outfit.updatedAt = touchNow();
+    appState.outfitViewMode[outfit.id] = 'look';
+    persistState();
+    showToast(`已更新「${outfit.name}」的超清 Look 效果图`);
+    render();
+  } catch (err) {
+    showToast(err?.message || '读取搭配照片失败', 'error');
+  }
+}
+
+async function handleGenerateOutfitLook(outfitId) {
+  const outfit = appState.outfits.find(o => o.id === outfitId);
+  if (!outfit || appState.generatingLookIds[outfitId]) return;
+  const items = getOutfitItems(outfit);
+  if (!items.length) {
+    showToast('该搭配暂无关联单品，请先添加单品', 'warning');
+    return;
+  }
+  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
+    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+    return;
+  }
+  appState.generatingLookIds[outfitId] = true;
+  render();
+  showToast('正在调用 AI 生成极简都市男装 Lookbook 效果图…');
+  try {
+    const res = await generateOutfitLookImage(outfit, items, appState.apiConfig);
+    outfit.imageDataUrl = res.dataUrl;
+    outfit.imageDirty = true;
+    outfit.aiGeneratedLook = true;
+    outfit.updatedAt = touchNow();
+    appState.outfitViewMode[outfit.id] = 'look';
+    persistState();
+    showToast(`已为「${outfit.name}」生成 AI Look 效果图（${res.model}）`);
+  } catch (err) {
+    showToast(err?.message || 'AI 生成 Look 效果图失败', 'error');
+  } finally {
+    delete appState.generatingLookIds[outfitId];
+    render();
+  }
+}
+
+async function handleGenerateStudioLook() {
+  if (appState.studio.lookBusy) return;
+  const items = appState.studio.itemIds.map(id => getItemById(id)).filter(Boolean);
+  if (items.length < 2) {
+    showToast('请先在画布中挑选至少 2 件单品再生成 Look 效果图', 'warning');
+    return;
+  }
+  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
+    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+    return;
+  }
+  appState.studio.lookBusy = true;
+  render();
+  showToast('正在调用 AI 生成极简都市男装 Lookbook 效果图…');
+  try {
+    const res = await generateOutfitLookImage(
+      { name: appState.studio.name, style: appState.studio.style, occasion: appState.studio.occasion },
+      items,
+      appState.apiConfig
+    );
+    appState.studio.imageDataUrl = res.dataUrl;
+    appState.studio.aiGeneratedLook = true;
+    showToast(`AI Look 效果图已生成（${res.model}），保存搭配后将自动同步`);
+  } catch (err) {
+    showToast(err?.message || 'AI 生成 Look 效果图失败', 'error');
+  } finally {
+    appState.studio.lookBusy = false;
+    render();
+  }
 }
 
 // ---------- Filtering & Grouping ----------
@@ -7291,6 +7681,7 @@ async function handleIncomingFiles(fileList) {
       const { file, res } = entry;
       const detectedItems = Array.isArray(res?.items) && res.items.length > 0 ? res.items : [];
       const groupId = uid('grp');
+      const sourceLookUrl = res?.sourceImageDataUrl || '';
       for (let i = 0; i < detectedItems.length; i++) {
         const rec = detectedItems[i];
         newDrafts.push({
@@ -7300,6 +7691,7 @@ async function handleIncomingFiles(fileList) {
           sourceGroupSize: detectedItems.length,
           sourceIndex: i + 1,
           sourceOutfitName: res.outfitName || '',
+          sourceImageDataUrl: sourceLookUrl,
           ...rec,
           brand: '',
           price: '',
@@ -7334,6 +7726,7 @@ async function handleSamplePresetRecognize(presetKey) {
   if (sample) {
     const res = await recognizeImageItems(sample.dataUrl, sample.fileName, appState.apiConfig);
     const groupId = uid('grp');
+    const sourceLookUrl = res?.sourceImageDataUrl || '';
     for (let i = 0; i < (res.items || []).length; i++) {
       const rec = res.items[i];
       appState.uploadModal.drafts.push({
@@ -7343,6 +7736,7 @@ async function handleSamplePresetRecognize(presetKey) {
         sourceGroupSize: res.items.length,
         sourceIndex: i + 1,
         sourceOutfitName: res.outfitName || '',
+        sourceImageDataUrl: sourceLookUrl,
         ...rec,
         brand: 'Atelier Sample',
         price: '',
@@ -7392,9 +7786,17 @@ function commitUploadDrafts() {
 
     if (d.sourceGroupId) {
       if (!groupCommitted.has(d.sourceGroupId)) {
-        groupCommitted.set(d.sourceGroupId, { outfitName: d.sourceOutfitName || '', items: [] });
+        groupCommitted.set(d.sourceGroupId, {
+          outfitName: d.sourceOutfitName || '',
+          sourceImageDataUrl: d.sourceImageDataUrl || '',
+          items: [],
+        });
       }
-      groupCommitted.get(d.sourceGroupId).items.push(newItem);
+      const grpEntry = groupCommitted.get(d.sourceGroupId);
+      if (!grpEntry.sourceImageDataUrl && d.sourceImageDataUrl) {
+        grpEntry.sourceImageDataUrl = d.sourceImageDataUrl;
+      }
+      grpEntry.items.push(newItem);
     }
   }
 
@@ -7412,8 +7814,9 @@ function commitUploadDrafts() {
       const primaryStyle = grp.items[0]?.style || '日常休闲';
       const primaryOcc = grp.items[0]?.occasions?.[0] || '日常通勤';
       const fallbackName = grp.items.slice(0, 2).map(it => it.subCategory || it.name).join(' × ') + '穿搭';
+      const newOutfitId = uid('outfit');
       appState.outfits.unshift({
-        id: uid('outfit'),
+        id: newOutfitId,
         name: grp.outfitName || fallbackName,
         itemIds: grp.items.map(it => it.id),
         seasons: sharedSeasons.length ? sharedSeasons : ['春', '秋'],
@@ -7423,7 +7826,9 @@ function commitUploadDrafts() {
         rating: 5,
         wearCount: 0,
         lastWorn: '',
-        notes: '由全身穿搭照自动拆出并关联建档',
+        imageDataUrl: grp.sourceImageDataUrl || '',
+        aiGeneratedLook: false,
+        notes: grp.sourceImageDataUrl ? '由全身穿搭照自动拆出单品并关联超清 Look 原图' : '由全身穿搭照自动拆出并关联建档',
         createdAt: now,
         updatedAt: now,
       });
@@ -7433,11 +7838,11 @@ function commitUploadDrafts() {
 
   appState.uploadModal.drafts = [];
   appState.uploadModal.open = false;
-  appState.activeTab = 'items';
+  appState.activeTab = createdOutfits > 0 ? 'outfits' : 'items';
   persistState();
   showToast(
     createdOutfits > 0
-      ? `已成功入库 ${addedCount} 件单品，并同步创建 ${createdOutfits} 套关联搭配`
+      ? `已入库 ${addedCount} 件单品，并关联创建 ${createdOutfits} 套搭配（含 Look 效果图）`
       : `已成功识别并入库 ${addedCount} 件新单品`
   );
   render();
@@ -7634,20 +8039,48 @@ function renderOutfitCard(outfit) {
   const items = getOutfitItems(outfit);
   const avgTemp = outfit.tempRange ? Math.round((outfit.tempRange[0] + outfit.tempRange[1]) / 2) : 18;
   const evalRes = scoreOutfit(items, { temperature: avgTemp, occasion: outfit.occasion });
+  const hasLook = Boolean(outfit.imageDataUrl);
+  const showLook = hasLook && appState.outfitViewMode[outfit.id] !== 'collage';
+  const isGenerating = Boolean(appState.generatingLookIds[outfit.id]);
 
   return `
-    <article class="garment-card rounded-xl overflow-hidden flex flex-col">
-      <div class="relative aspect-[4/3] studio-frame cursor-pointer" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">
-        ${renderOutfitCollage(items)}
+    <article class="garment-card rounded-xl overflow-hidden flex flex-col group">
+      <div class="relative aspect-[4/5] studio-frame cursor-pointer overflow-hidden flex items-center justify-center" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">
+        ${showLook ? `
+          <img src="${uiEsc(outfit.imageDataUrl)}" alt="${uiEsc(outfit.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]" loading="lazy" />
+        ` : renderOutfitCollage(items)}
         <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-          <span class="px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--foreground)] tabular-nums">
+          <span class="px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--foreground)] tabular-nums backdrop-blur-sm">
             AI ${evalRes.total}分
           </span>
+          ${hasLook ? `
+            <span class="px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)] backdrop-blur-sm">
+              ${outfit.aiGeneratedLook ? 'AI Look' : 'Look 实拍'}
+            </span>
+          ` : ''}
         </div>
         <div class="absolute top-2.5 right-2.5">
-          <span class="px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)]">
+          <span class="px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)] backdrop-blur-sm">
             ${uiEsc(outfit.occasion || '通勤')}
           </span>
+        </div>
+        <div class="absolute inset-x-2.5 bottom-2.5 flex items-center justify-between gap-1.5">
+          ${hasLook ? `
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="查看超清大图">
+              高清大图
+            </button>
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="toggle-outfit-view" data-id="${uiEsc(outfit.id)}">
+              ${showLook ? '单品拼图' : '看 Look 图'}
+            </button>
+          ` : `
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm inline-flex items-center gap-1" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
+              ${ICONS.sparkles}
+              <span>${isGenerating ? 'AI 生成中…' : 'AI 生成 Look'}</span>
+            </button>
+            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
+              上传 Look
+            </button>
+          `}
         </div>
       </div>
 
@@ -7918,6 +8351,31 @@ function renderStudioView() {
               </div>
             </div>
             <input id="studio-outfit-notes" type="text" value="${uiEsc(st.notes)}" placeholder="备注穿搭心得（可选）" class="field-input text-xs" />
+
+            <!-- Studio Look Photo Section -->
+            <div class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-medium text-[var(--foreground)]">搭配 Look 效果图（最高 4K 超清）</span>
+                ${st.imageDataUrl ? `<button type="button" class="text-[11px] text-[var(--error)] hover:underline" data-action="clear-studio-photo">清除照片</button>` : ''}
+              </div>
+              ${st.imageDataUrl ? `
+                <div class="relative aspect-[4/5] max-h-48 mx-auto studio-frame rounded-lg overflow-hidden flex items-center justify-center cursor-pointer" data-action="open-lightbox" data-studio-look="1">
+                  <img src="${uiEsc(st.imageDataUrl)}" alt="搭配 Look 预览" class="w-full h-full object-contain" />
+                  <span class="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)]">${st.aiGeneratedLook ? 'AI Look' : '实拍 Look'}</span>
+                </div>
+              ` : ''}
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" class="btn-secondary justify-center !py-1.5 text-xs" data-action="trigger-studio-photo">
+                  ${ICONS.camera}
+                  <span>${st.imageDataUrl ? '更换 Look 图' : '上传 Look 图'}</span>
+                </button>
+                <button type="button" class="btn-secondary justify-center !py-1.5 text-xs" data-action="generate-studio-look" ${st.lookBusy ? 'disabled' : ''}>
+                  ${ICONS.sparkles}
+                  <span>${st.lookBusy ? 'AI 生成中…' : 'AI 生成 Look'}</span>
+                </button>
+              </div>
+            </div>
+
             <button type="button" class="btn-primary w-full py-2.5" data-action="studio-save">${st.editingOutfitId ? '保存修改到搭配库' : '保存至搭配库并建立关联'}</button>
           </div>
         </div>
@@ -8389,7 +8847,8 @@ function renderItemDrawer() {
         </div>
 
         <div class="relative aspect-[4/3] studio-frame ${item.useCutout ? 'cutout-checker' : ''} rounded-xl flex items-center justify-center p-4 overflow-hidden">
-          <img src="${uiEsc(imgSrc)}" alt="${uiEsc(item.name)}" class="max-h-full max-w-full object-contain" />
+          <img src="${uiEsc(imgSrc)}" alt="${uiEsc(item.name)}" class="max-h-full max-w-full object-contain cursor-zoom-in" data-action="open-lightbox" data-item-id="${uiEsc(item.id)}" title="点击查看高清大图" />
+          <button type="button" class="absolute bottom-2.5 left-2.5 px-2 py-1 rounded-lg text-[11px] pill-surface border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] backdrop-blur-sm" data-action="open-lightbox" data-item-id="${uiEsc(item.id)}">高清大图</button>
           ${hasCutout ? `
             <div class="absolute bottom-2.5 right-2.5 inline-flex rounded-lg border border-[var(--border)] pill-surface p-0.5">
               <button type="button" class="px-2 py-1 rounded text-xs ${item.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="toggle-item-cutout" data-id="${uiEsc(item.id)}" data-val="1">智能抠图</button>
@@ -8531,6 +8990,9 @@ function renderOutfitDrawer() {
     occasion: outfit.occasion,
     wardrobe: appState.items,
   });
+  const hasLook = Boolean(outfit.imageDataUrl);
+  const showLook = hasLook && appState.outfitViewMode[outfit.id] !== 'collage';
+  const isGenerating = Boolean(appState.generatingLookIds[outfit.id]);
 
   return `
     <div class="drawer-backdrop">
@@ -8541,8 +9003,42 @@ function renderOutfitDrawer() {
           <button type="button" class="p-1.5 rounded-lg hover:bg-[var(--content,var(--background))]" data-action="close-drawers">${ICONS.close}</button>
         </div>
 
-        <div class="aspect-[4/3] studio-frame rounded-xl overflow-hidden">
-          ${renderOutfitCollage(items)}
+        <div class="space-y-2.5">
+          ${hasLook ? `
+            <div class="flex items-center justify-between gap-2">
+              <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--content,var(--background))] p-0.5">
+                <button type="button" class="px-2.5 py-1 rounded-md text-xs transition-colors ${showLook ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}" data-action="set-outfit-view" data-id="${uiEsc(outfit.id)}" data-mode="look">
+                  ${outfit.aiGeneratedLook ? 'AI Look 效果图' : '穿搭 Look 实拍'}
+                </button>
+                <button type="button" class="px-2.5 py-1 rounded-md text-xs transition-colors ${!showLook ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}" data-action="set-outfit-view" data-id="${uiEsc(outfit.id)}" data-mode="collage">
+                  单品拼图
+                </button>
+              </div>
+              <button type="button" class="text-xs text-[var(--link)] hover:underline" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}">查看超清大图</button>
+            </div>
+          ` : ''}
+
+          <div class="relative ${showLook ? 'aspect-[3/4]' : 'aspect-[4/3]'} studio-frame rounded-xl overflow-hidden flex items-center justify-center">
+            ${showLook ? `
+              <img src="${uiEsc(outfit.imageDataUrl)}" alt="${uiEsc(outfit.name)}" class="w-full h-full object-contain cursor-zoom-in" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="点击查看超清大图" />
+            ` : renderOutfitCollage(items)}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" class="btn-secondary flex-1 justify-center !py-1.5 text-xs" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
+              ${ICONS.camera}
+              <span>${hasLook ? '更换 Look 图' : '上传 Look 实拍'}</span>
+            </button>
+            <button type="button" class="btn-secondary flex-1 justify-center !py-1.5 text-xs" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
+              ${ICONS.sparkles}
+              <span>${isGenerating ? 'AI 生成中…' : (hasLook ? 'AI 重新生成 Look' : 'AI 生成 Look')}</span>
+            </button>
+            ${hasLook ? `
+              <button type="button" class="btn-secondary !py-1.5 !px-2.5 text-xs text-[var(--error)]" data-action="remove-outfit-photo" data-id="${uiEsc(outfit.id)}" title="移除搭配 Look 图">
+                移除
+              </button>
+            ` : ''}
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -8721,10 +9217,18 @@ function renderUploadModal() {
 
             ${u.drafts.length > 0 ? (() => {
               const groupCounts = {};
+              const groupLookThumbs = {};
               for (const dr of u.drafts) {
-                if (dr.sourceGroupId) groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
+                if (dr.sourceGroupId) {
+                  groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
+                  if (dr.sourceImageDataUrl && !groupLookThumbs[dr.sourceGroupId]) {
+                    groupLookThumbs[dr.sourceGroupId] = dr.sourceImageDataUrl;
+                  }
+                }
               }
-              const multiOutfitGroupCount = Object.values(groupCounts).filter(c => c >= 2).length;
+              const multiGroupIds = Object.entries(groupCounts).filter(([, c]) => c >= 2).map(([gid]) => gid);
+              const multiOutfitGroupCount = multiGroupIds.length;
+              const previewLookUrl = multiGroupIds.map(gid => groupLookThumbs[gid]).find(Boolean) || '';
               return `
               <div class="space-y-3 pt-2 border-t border-[var(--border)]">
                 <div class="flex items-center justify-between">
@@ -8740,7 +9244,7 @@ function renderUploadModal() {
                         ${d.sourceGroupSize > 1 ? `<span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)]">同图拆出 ${d.sourceIndex}/${d.sourceGroupSize}</span>` : ''}
                       </div>
                       <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
-                        ${d.croppedFromOutfit ? '单品裁切' : '原图展示'}
+                        ${d.croppedFromOutfit ? '单品裁切（超清原像素）' : '超清原图展示'}
                       </div>
                     </div>
 
@@ -8797,9 +9301,13 @@ function renderUploadModal() {
                 `).join('')}
 
                 ${multiOutfitGroupCount > 0 ? `
-                  <label class="flex items-center gap-2 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
-                    <input type="checkbox" ${u.saveAsOutfit ? 'checked' : ''} class="accent-[var(--primary)]" data-action="toggle-upload-save-outfit" />
-                    <span>同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</span>
+                  <label class="flex items-center gap-3 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
+                    <input type="checkbox" ${u.saveAsOutfit ? 'checked' : ''} class="accent-[var(--primary)] shrink-0" data-action="toggle-upload-save-outfit" />
+                    ${previewLookUrl ? `<img src="${uiEsc(previewLookUrl)}" alt="搭配 Look 原图" class="w-10 h-12 rounded-lg object-cover border border-[var(--border)] shrink-0" />` : ''}
+                    <div class="min-w-0">
+                      <div class="font-medium">同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</div>
+                      <div class="text-[11px] text-[var(--muted-foreground)] mt-0.5">${previewLookUrl ? '自动关联上传原图作为搭配 Look 效果图（最高 4K 超清）' : '自动关联拆出的单品建档'}</div>
+                    </div>
                   </label>
                 ` : ''}
 
@@ -9197,6 +9705,22 @@ function renderToastOnly() {
   `;
 }
 
+function renderLightbox() {
+  const lb = appState.lightbox;
+  if (!lb || !lb.src) return '';
+  return `
+    <div class="fixed inset-0 z-[95] bg-black/90 backdrop-blur-sm flex flex-col items-center justify-center p-4 sm:p-8" data-action="close-lightbox">
+      <div class="w-full max-w-5xl flex items-center justify-between gap-3 pb-3 text-white">
+        <div class="text-sm font-medium truncate">${uiEsc(lb.title || '超清预览')}</div>
+        <button type="button" class="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium text-white shrink-0" data-action="close-lightbox">关闭</button>
+      </div>
+      <div class="flex-1 w-full flex items-center justify-center min-h-0" data-action="close-lightbox">
+        <img src="${uiEsc(lb.src)}" alt="${uiEsc(lb.title || '超清预览')}" class="max-h-[86vh] max-w-[95vw] object-contain rounded-xl shadow-2xl" />
+      </div>
+    </div>
+  `;
+}
+
 function render() {
   const root = document.getElementById('app');
   if (!root) return;
@@ -9306,6 +9830,7 @@ function render() {
     ${renderOutfitDrawer()}
     ${renderUploadModal()}
     ${renderSettingsModal()}
+    ${renderLightbox()}
     <div id="toast-slot"></div>
   `;
 
@@ -9579,10 +10104,106 @@ function bindEvents() {
       return;
     }
 
+    // Outfit Look photo & HD Lightbox actions
+    if (action === 'toggle-outfit-view') {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      appState.outfitViewMode[id] = appState.outfitViewMode[id] === 'collage' ? 'look' : 'collage';
+      render();
+      return;
+    }
+    if (action === 'set-outfit-view') {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      appState.outfitViewMode[id] = btn.dataset.mode === 'collage' ? 'collage' : 'look';
+      render();
+      return;
+    }
+    if (action === 'trigger-outfit-photo') {
+      e.stopPropagation();
+      appState.pendingLookUploadTarget = { type: 'outfit', id: btn.dataset.id };
+      const inp = document.getElementById('outfit-photo-input');
+      if (inp) inp.click();
+      return;
+    }
+    if (action === 'trigger-studio-photo') {
+      e.stopPropagation();
+      appState.pendingLookUploadTarget = { type: 'studio' };
+      const inp = document.getElementById('outfit-photo-input');
+      if (inp) inp.click();
+      return;
+    }
+    if (action === 'generate-outfit-look') {
+      e.stopPropagation();
+      handleGenerateOutfitLook(btn.dataset.id);
+      return;
+    }
+    if (action === 'generate-studio-look') {
+      e.stopPropagation();
+      handleGenerateStudioLook();
+      return;
+    }
+    if (action === 'remove-outfit-photo') {
+      e.stopPropagation();
+      const outfit = appState.outfits.find(o => o.id === btn.dataset.id);
+      if (!outfit) return;
+      outfit.imageDataUrl = '';
+      outfit.imagePath = '';
+      outfit.aiGeneratedLook = false;
+      delete outfit.imageDirty;
+      outfit.updatedAt = touchNow();
+      delete appState.outfitViewMode[outfit.id];
+      persistState();
+      showToast('已移除该搭配的 Look 效果图');
+      render();
+      return;
+    }
+    if (action === 'clear-studio-photo') {
+      e.stopPropagation();
+      appState.studio.imageDataUrl = '';
+      appState.studio.aiGeneratedLook = false;
+      render();
+      return;
+    }
+    if (action === 'open-lightbox') {
+      e.stopPropagation();
+      let src = '';
+      let title = '';
+      if (btn.dataset.outfitId) {
+        const outfit = appState.outfits.find(o => o.id === btn.dataset.outfitId);
+        if (outfit?.imageDataUrl) {
+          src = outfit.imageDataUrl;
+          title = `${outfit.name}${outfit.aiGeneratedLook ? ' · AI Look' : ' · Look 实拍'}`;
+        }
+      } else if (btn.dataset.itemId) {
+        const item = getItemById(btn.dataset.itemId);
+        if (item) {
+          src = getItemVisualSrc(item);
+          title = item.name;
+        }
+      } else if (btn.dataset.studioLook && appState.studio.imageDataUrl) {
+        src = appState.studio.imageDataUrl;
+        title = appState.studio.name || '搭配台 Look 预览';
+      }
+      if (src) {
+        appState.lightbox = { src, title };
+        render();
+      }
+      return;
+    }
+    if (action === 'close-lightbox') {
+      e.stopPropagation();
+      appState.lightbox = null;
+      render();
+      return;
+    }
+
     if (action === 'go-studio' || action === 'new-studio-outfit') {
       if (action === 'new-studio-outfit') {
         appState.studio.editingOutfitId = null;
         appState.studio.name = '';
+        appState.studio.imageDataUrl = '';
+        appState.studio.aiGeneratedLook = false;
       }
       appState.activeTab = 'studio';
       render();
@@ -9606,6 +10227,8 @@ function bindEvents() {
     if (action === 'studio-clear') {
       appState.studio.itemIds = [];
       appState.studio.editingOutfitId = null;
+      appState.studio.imageDataUrl = '';
+      appState.studio.aiGeneratedLook = false;
       render();
       return;
     }
@@ -9667,6 +10290,16 @@ function bindEvents() {
           target.style = appState.studio.style;
           target.tempRange = tempRange;
           target.notes = notesVal;
+          if (appState.studio.imageDataUrl !== (target.imageDataUrl || '')) {
+            target.imageDataUrl = appState.studio.imageDataUrl || '';
+            if (!target.imageDataUrl) {
+              target.imagePath = '';
+              delete target.imageDirty;
+            } else {
+              target.imageDirty = true;
+            }
+          }
+          target.aiGeneratedLook = Boolean(appState.studio.aiGeneratedLook && target.imageDataUrl);
           target.updatedAt = now;
           persistState();
           showToast(`已更新搭配「${nameVal}」`);
@@ -9687,6 +10320,8 @@ function bindEvents() {
         rating: 5,
         wearCount: 0,
         lastWorn: '',
+        imageDataUrl: appState.studio.imageDataUrl || '',
+        aiGeneratedLook: Boolean(appState.studio.aiGeneratedLook && appState.studio.imageDataUrl),
         notes: notesVal,
         createdAt: now,
         updatedAt: now,
@@ -9695,6 +10330,8 @@ function bindEvents() {
       appState.studio.editingOutfitId = null;
       appState.studio.name = '';
       appState.studio.notes = '';
+      appState.studio.imageDataUrl = '';
+      appState.studio.aiGeneratedLook = false;
       persistState();
       showToast(`已保存「${nameVal}」至搭配库`);
       appState.activeTab = 'outfits';
@@ -10119,6 +10756,10 @@ function bindEvents() {
       await handleIncomingFiles(picked);
       return;
     }
+    if (t.id === 'outfit-photo-input') {
+      await handleUploadOutfitLookPhoto(picked[0]);
+      return;
+    }
     if (t.id === 'notion-file-input') {
       await handleNotionFileImport(picked[0]);
       return;
@@ -10172,6 +10813,7 @@ function bindEvents() {
       fileHost.innerHTML = `
         <input id="modal-camera-input" type="file" accept="image/*" capture="environment" />
         <input id="modal-file-input" type="file" accept="image/*" multiple />
+        <input id="outfit-photo-input" type="file" accept="image/*" />
         <input id="notion-file-input" type="file" accept=".zip,.csv,.tsv,text/csv" />
         <input id="import-backup-input" type="file" accept=".json,application/json" />
         <input id="purchase-image-input" type="file" accept="image/*" />
@@ -10179,6 +10821,12 @@ function bindEvents() {
       document.body.appendChild(fileHost);
       fileHost.addEventListener('change', handlePersistentFileChange);
     }
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && appState.lightbox) {
+        appState.lightbox = null;
+        render();
+      }
+    });
   }
 
   root.addEventListener('change', async (e) => {

@@ -284,18 +284,34 @@ async function putRemoteFileWithRetry(syncConfig, filePath, base64Content, messa
   return lastRes;
 }
 
+function guessMimeFromPath(imagePath) {
+  const lower = String(imagePath || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+function guessExtFromDataUrl(dataUrl) {
+  const m = String(dataUrl || '').match(/^data:image\/([a-zA-Z0-9.+-]+);base64,/);
+  const sub = (m ? m[1] : 'jpeg').toLowerCase();
+  if (sub === 'png') return 'png';
+  if (sub === 'webp') return 'webp';
+  return 'jpg';
+}
+
 export async function fetchPrivateImageAsDataUrl(syncConfig, imagePath) {
   if (!imagePath || !syncConfig?.token) return '';
   try {
     const file = await getRemoteFile(syncConfig, imagePath, false);
     if (!file) return '';
-    if (file.content) {
+    const mime = guessMimeFromPath(imagePath);
+    if (file.content && file.content.trim()) {
       const clean = file.content.replace(/\s+/g, '');
-      const mime = imagePath.endsWith('.png') ? 'image/png' : 'image/jpeg';
       return `data:${mime};base64,${clean}`;
     }
     if (file.git_url) {
       const res = await fetch(file.git_url, {
+        cache: 'no-store',
         headers: {
           Accept: 'application/vnd.github+json',
           Authorization: `Bearer ${syncConfig.token}`,
@@ -305,7 +321,6 @@ export async function fetchPrivateImageAsDataUrl(syncConfig, imagePath) {
         const blobJson = await res.json();
         if (blobJson.content) {
           const clean = blobJson.content.replace(/\s+/g, '');
-          const mime = imagePath.endsWith('.png') ? 'image/png' : 'image/jpeg';
           return `data:${mime};base64,${clean}`;
         }
       }
@@ -341,17 +356,21 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     return { status: 'disabled', merged: localState };
   }
 
-  // 1. Upload any un-synced local item images into images/<id>.png
+  // 1a. Upload any un-synced or updated local item images into images/<id>.<ext>
   const itemsPrepared = [];
   for (const item of (localState.items || [])) {
     const copy = { ...item };
-    if (copy.imageDataUrl && !copy.imagePath) {
-      const path = `images/${copy.id}.png`;
+    if (copy.imageDataUrl && (!copy.imagePath || copy.imageDirty)) {
+      const ext = guessExtFromDataUrl(copy.imageDataUrl);
+      const path = copy.imageDirty && copy.imagePath
+        ? `images/${copy.id}_${Date.now().toString(36)}.${ext}`
+        : `images/${copy.id}.${ext}`;
       const b64 = dataUrlToBase64Body(copy.imageDataUrl);
       if (b64) {
         const upRes = await putRemoteFileWithRetry(syncConfig, path, b64, `sync: upload image ${copy.id}`);
         if (upRes && upRes.ok) {
           copy.imagePath = path;
+          delete copy.imageDirty;
           if (imageCacheOps?.set) await imageCacheOps.set(path, copy.imageDataUrl);
         }
       }
@@ -370,18 +389,45 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     itemsPrepared.push(copy);
   }
 
-  const stripBase64ForCloud = (items) => items.map(it => {
-    const clean = { ...it };
+  // 1b. Upload any un-synced or updated outfit Look photos into images/outfits/<id>.<ext>
+  const outfitsPrepared = [];
+  for (const outfit of (localState.outfits || [])) {
+    const copy = { ...outfit };
+    if (copy.imageDataUrl && (!copy.imagePath || copy.imageDirty)) {
+      const ext = guessExtFromDataUrl(copy.imageDataUrl);
+      const path = copy.imageDirty && copy.imagePath
+        ? `images/outfits/${copy.id}_${Date.now().toString(36)}.${ext}`
+        : `images/outfits/${copy.id}.${ext}`;
+      const b64 = dataUrlToBase64Body(copy.imageDataUrl);
+      if (b64) {
+        const upRes = await putRemoteFileWithRetry(syncConfig, path, b64, `sync: upload outfit look ${copy.id}`);
+        if (upRes && upRes.ok) {
+          copy.imagePath = path;
+          delete copy.imageDirty;
+          if (imageCacheOps?.set) await imageCacheOps.set(path, copy.imageDataUrl);
+        }
+      }
+    }
+    outfitsPrepared.push(copy);
+  }
+
+  const stripBase64ForCloud = (rows) => rows.map(row => {
+    const clean = { ...row };
     if (clean.imagePath && clean.imageDataUrl) delete clean.imageDataUrl;
     if (clean.cutoutPath && clean.cutoutDataUrl) delete clean.cutoutDataUrl;
+    delete clean.imageDirty;
     return clean;
   });
 
   const hydrateMergedItems = async (items) => Promise.all(items.map(async (it) => {
     const localMatch = itemsPrepared.find(x => x.id === it.id);
     const out = { ...it };
-    if (!out.imageDataUrl && localMatch?.imageDataUrl) out.imageDataUrl = localMatch.imageDataUrl;
-    if (!out.cutoutDataUrl && localMatch?.cutoutDataUrl) out.cutoutDataUrl = localMatch.cutoutDataUrl;
+    if (!out.imageDataUrl && localMatch?.imageDataUrl && (!out.imagePath || out.imagePath === localMatch.imagePath)) {
+      out.imageDataUrl = localMatch.imageDataUrl;
+    }
+    if (!out.cutoutDataUrl && localMatch?.cutoutDataUrl && (!out.cutoutPath || out.cutoutPath === localMatch.cutoutPath)) {
+      out.cutoutDataUrl = localMatch.cutoutDataUrl;
+    }
     if (!out.imageDataUrl && out.imagePath && imageCacheOps?.get) {
       const cached = await imageCacheOps.get(out.imagePath);
       if (cached) out.imageDataUrl = cached;
@@ -389,6 +435,19 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     if (!out.cutoutDataUrl && out.cutoutPath && imageCacheOps?.get) {
       const cachedC = await imageCacheOps.get(out.cutoutPath);
       if (cachedC) out.cutoutDataUrl = cachedC;
+    }
+    return out;
+  }));
+
+  const hydrateMergedOutfits = async (outfits) => Promise.all(outfits.map(async (o) => {
+    const localMatch = outfitsPrepared.find(x => x.id === o.id);
+    const out = { ...o };
+    if (!out.imageDataUrl && localMatch?.imageDataUrl && (!out.imagePath || out.imagePath === localMatch.imagePath)) {
+      out.imageDataUrl = localMatch.imageDataUrl;
+    }
+    if (!out.imageDataUrl && out.imagePath && imageCacheOps?.get) {
+      const cached = await imageCacheOps.get(out.imagePath);
+      if (cached) out.imageDataUrl = cached;
     }
     return out;
   }));
@@ -409,22 +468,26 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     }
 
     const merged = mergeWardrobeStates(
-      { ...localState, items: itemsPrepared },
+      { ...localState, items: itemsPrepared, outfits: outfitsPrepared },
       remoteState
     );
 
     const cloudItems = stripBase64ForCloud(merged.items);
+    const cloudOutfits = stripBase64ForCloud(merged.outfits);
     const cloudDoc = {
       schemaVersion: 2,
       updatedAt: merged.updatedAt,
       items: cloudItems,
-      outfits: merged.outfits,
+      outfits: cloudOutfits,
       deletedIds: merged.deletedIds,
     };
 
     // If cloud already matches merged state exactly, skip redundant commit to avoid unnecessary 409s
     if (remoteState && stableCloudFingerprint(remoteState) === stableCloudFingerprint(cloudDoc)) {
-      const hydratedItems = await hydrateMergedItems(merged.items);
+      const [hydratedItems, hydratedOutfits] = await Promise.all([
+        hydrateMergedItems(merged.items),
+        hydrateMergedOutfits(merged.outfits),
+      ]);
       return {
         status: 'synced',
         sha: remoteSha,
@@ -433,6 +496,7 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
           ...merged,
           updatedAt: remoteState.updatedAt || merged.updatedAt,
           items: hydratedItems,
+          outfits: hydratedOutfits,
         },
       };
     }
@@ -462,7 +526,10 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
       throw new Error(`同步到 GitHub 失败 (${putRes.status})${detail}`);
     }
     const putJson = await putRes.json();
-    const hydratedItems = await hydrateMergedItems(merged.items);
+    const [hydratedItems, hydratedOutfits] = await Promise.all([
+      hydrateMergedItems(merged.items),
+      hydrateMergedOutfits(merged.outfits),
+    ]);
 
     return {
       status: 'synced',
@@ -471,6 +538,7 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
       merged: {
         ...merged,
         items: hydratedItems,
+        outfits: hydratedOutfits,
       },
     };
   }
