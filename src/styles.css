@@ -246,6 +246,23 @@ html, body {
   padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
 }
 
+/* Foldable unfolded screens & touch tablets: keep bottom nav dock reachable even in wide/landscape inner screen */
+@media (pointer: coarse) and (max-width: 1200px) {
+  #desktop-top-nav,
+  #btn-open-upload {
+    display: none !important;
+  }
+  #mobile-bottom-bar {
+    display: block !important;
+  }
+  #app-main {
+    padding-bottom: 6.5rem !important;
+  }
+  #toast-banner {
+    bottom: 5rem !important;
+  }
+}
+
 .safe-top {
   padding-top: env(safe-area-inset-top);
 }

@@ -1809,9 +1809,8 @@ function renderAiView() {
         <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
           <div class="flex items-center justify-between gap-2">
             <h3 class="text-sm font-semibold text-[var(--foreground)]">想买的新衣服信息</h3>
-            <label class="btn-secondary !py-1 !px-2.5 cursor-pointer text-xs">
+            <label for="purchase-image-input" class="btn-secondary !py-1 !px-2.5 cursor-pointer text-xs">
               ${ICONS.upload}<span>识图自动填入</span>
-              <input type="file" accept="image/*" class="hidden" id="purchase-image-input" />
             </label>
           </div>
           <input id="purchase-name" type="text" value="${uiEsc(pc.name)}" placeholder="商品名（如：米白羊毛西装）" class="field-input" />
@@ -2229,13 +2228,11 @@ function renderUploadModal() {
           <div class="space-y-4">
             ${renderAiStatusBanner(false)}
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <label class="flex items-center justify-center gap-2 rounded-xl p-3.5 bg-[var(--primary)] text-[var(--primary-foreground)] font-medium text-xs cursor-pointer touch-target">
-                <input id="modal-camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
+              <label for="modal-camera-input" class="flex items-center justify-center gap-2 rounded-xl p-3.5 bg-[var(--primary)] text-[var(--primary-foreground)] font-medium text-xs cursor-pointer touch-target">
                 ${ICONS.camera}
                 <span>手机拍照直入衣橱</span>
               </label>
-              <label class="flex items-center justify-center gap-2 rounded-xl p-3.5 bg-[var(--content,var(--background))] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)] font-medium text-xs cursor-pointer touch-target transition-colors">
-                <input id="modal-file-input" type="file" accept="image/*" multiple class="hidden" />
+              <label for="modal-file-input" class="flex items-center justify-center gap-2 rounded-xl p-3.5 bg-[var(--content,var(--background))] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)] font-medium text-xs cursor-pointer touch-target transition-colors">
                 ${ICONS.upload}
                 <span>从相册 / 文件多选或拖入</span>
               </label>
@@ -2435,8 +2432,7 @@ function renderUploadModal() {
               </p>
             </div>
 
-            <label class="block border-2 border-dashed border-[var(--border)] hover:border-[var(--primary)] rounded-2xl p-4 text-center cursor-pointer bg-[var(--content,var(--background))] transition-colors">
-              <input id="notion-file-input" type="file" accept=".zip,.csv,.tsv,text/csv" class="hidden" />
+            <label for="notion-file-input" class="block border-2 border-dashed border-[var(--border)] hover:border-[var(--primary)] rounded-2xl p-4 text-center cursor-pointer bg-[var(--content,var(--background))] transition-colors">
               <div class="flex flex-col items-center gap-1.5">
                 <span class="text-xs font-semibold text-[var(--foreground)]">点击选择或拖入 Notion 导出的 .zip / .csv 文件</span>
                 <span class="text-xs text-[var(--muted-foreground)]">纯前端本地解析，不会将你的个人资料传给任何第三方服务器</span>
@@ -2675,9 +2671,8 @@ function renderSettingsModal() {
           <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">数据备份与恢复（本地离线持久化）</h3>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="btn-secondary" data-action="export-backup">导出 JSON 备份</button>
-            <label class="btn-secondary cursor-pointer">
+            <label for="import-backup-input" class="btn-secondary cursor-pointer">
               <span>导入恢复备份</span>
-              <input id="import-backup-input" type="file" accept=".json,application/json" class="hidden" />
             </label>
             ${appState.settingsModal.confirmReset ? `
               <button type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--error)] text-white" data-action="confirm-clear-wardrobe">确认清空全部单品与搭配</button>
@@ -2726,7 +2721,7 @@ function renderToastOnly() {
     ? 'border-[var(--error)] text-[var(--error)]'
     : (appState.toast.type === 'warning' ? 'border-[var(--warning)] text-[var(--warning)]' : 'border-[var(--primary)] text-[var(--foreground)]');
   host.innerHTML = `
-    <div class="fixed bottom-20 sm:bottom-4 left-4 right-4 sm:left-auto sm:right-4 mx-auto sm:mx-0 z-[80] max-w-sm px-4 py-2.5 rounded-xl bg-[var(--card)] border ${colorCls} shadow-lg text-xs font-medium">
+    <div id="toast-banner" class="fixed bottom-20 lg:bottom-4 left-4 right-4 sm:left-auto sm:right-4 mx-auto sm:mx-0 z-[80] max-w-sm px-4 py-2.5 rounded-xl bg-[var(--card)] border ${colorCls} shadow-lg text-xs font-medium">
       ${uiEsc(appState.toast.message)}
     </div>
   `;
@@ -2766,7 +2761,7 @@ function render() {
           </div>
         </div>
 
-        <nav class="hidden sm:flex items-center gap-1">
+        <nav id="desktop-top-nav" class="hidden lg:flex items-center gap-1">
           ${tabs.map(([key, label, icon, count]) => `
             <button type="button" id="nav-tab-${key}" class="nav-tab ${appState.activeTab === key ? 'is-active' : ''}" data-action="switch-tab" data-tab="${key}">
               ${icon}
@@ -2784,10 +2779,9 @@ function render() {
           <button type="button" id="btn-toggle-theme" class="btn-secondary !px-2" data-action="toggle-theme" title="${darkNow ? '切换至浅色模式' : '切换至深色模式'}">
             ${darkNow ? ICONS.sun : ICONS.moon}
           </button>
-          <button type="button" id="btn-open-upload" class="hidden sm:inline-flex btn-primary" data-action="open-upload">
+          <button type="button" id="btn-open-upload" class="hidden lg:inline-flex btn-primary" data-action="open-upload">
             ${ICONS.upload}
-            <span class="hidden md:inline">导入 / 识图</span>
-            <span class="md:hidden">添加</span>
+            <span>导入 / 识图</span>
           </button>
           <button type="button" id="btn-open-settings" class="btn-secondary !px-2.5" data-action="open-settings" title="云端同步、扫码配对与数据设置">
             ${ICONS.settings}
@@ -2796,13 +2790,13 @@ function render() {
       </div>
     </header>
 
-    <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-24 sm:pb-6">
+    <main id="app-main" class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-24 lg:pb-6">
       ${mainContent}
     </main>
 
-    <!-- Mobile Fixed 5-Slot Bottom Navigation -->
-    <nav id="mobile-bottom-bar" class="sm:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border)] mobile-bottom-nav" aria-label="移动端主导航">
-      <div class="grid grid-cols-5 items-center max-w-lg mx-auto px-1 pt-1.5">
+    <!-- Mobile & Foldable Unfolded Fixed 5-Slot Bottom Navigation -->
+    <nav id="mobile-bottom-bar" class="lg:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border)] mobile-bottom-nav" aria-label="移动端与折叠屏主导航">
+      <div class="grid grid-cols-5 items-center max-w-2xl mx-auto px-2 sm:px-6 pt-1.5">
         <button type="button" id="mnav-items" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'items' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="items">
           ${ICONS.hanger}
           <span>单品库</span>
@@ -2812,7 +2806,7 @@ function render() {
           <span>搭配库</span>
         </button>
         <div class="flex items-center justify-center">
-          <button type="button" id="btn-mobile-add" class="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold shadow-sm touch-target" data-action="open-upload">
+          <button type="button" id="btn-mobile-add" class="inline-flex items-center justify-center gap-1 px-3.5 sm:px-5 py-2 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold shadow-sm touch-target" data-action="open-upload">
             ${ICONS.plus}
             <span>识图</span>
           </button>
@@ -3643,21 +3637,25 @@ function bindEvents() {
     }
   });
 
-  root.addEventListener('change', async (e) => {
+  async function handlePersistentFileChange(e) {
     const t = e.target;
-    if ((t.id === 'modal-file-input' || t.id === 'modal-camera-input') && t.files?.length) {
-      await handleIncomingFiles(t.files);
-      t.value = '';
+    if (!t || t.tagName !== 'INPUT' || t.type !== 'file') return;
+    const picked = Array.from(t.files || []).filter(Boolean);
+    // Reset value immediately after snapshotting FileList so selecting the same photo again works
+    try { t.value = ''; } catch { /* ignore */ }
+    if (!picked.length) return;
+
+    if (t.id === 'modal-file-input' || t.id === 'modal-camera-input') {
+      await handleIncomingFiles(picked);
       return;
     }
-    if (t.id === 'notion-file-input' && t.files?.[0]) {
-      await handleNotionFileImport(t.files[0]);
-      t.value = '';
+    if (t.id === 'notion-file-input') {
+      await handleNotionFileImport(picked[0]);
       return;
     }
-    if (t.id === 'import-backup-input' && t.files?.[0]) {
+    if (t.id === 'import-backup-input') {
       try {
-        const imported = await parseBackupFile(t.files[0]);
+        const imported = await parseBackupFile(picked[0]);
         appState.items = imported.items;
         appState.outfits = imported.outfits;
         if (imported.deletedIds) appState.deletedIds = imported.deletedIds;
@@ -3667,14 +3665,12 @@ function bindEvents() {
         render();
       } catch (err) {
         showToast(err.message || '备份导入失败', 'error');
-      } finally {
-        t.value = '';
       }
       return;
     }
-    if (t.id === 'purchase-image-input' && t.files?.[0]) {
+    if (t.id === 'purchase-image-input') {
       try {
-        const rec = await recognizeImageFile(t.files[0], t.files[0].name, appState.apiConfig);
+        const rec = await recognizeImageFile(picked[0], picked[0].name, appState.apiConfig);
         appState.ai.purchaseCandidate = {
           name: rec.name,
           category: rec.category,
@@ -3691,11 +3687,32 @@ function bindEvents() {
         render();
       } catch {
         showToast('图片识别失败，请更换图片', 'error');
-      } finally {
-        t.value = '';
       }
-      return;
     }
+  }
+
+  // Mount file inputs on document.body OUTSIDE #app so render() (root.innerHTML = ...) NEVER destroys them mid-gallery pick!
+  if (typeof document !== 'undefined' && document.body) {
+    let fileHost = document.getElementById('persistent-file-inputs');
+    if (!fileHost) {
+      fileHost = document.createElement('div');
+      fileHost.id = 'persistent-file-inputs';
+      fileHost.setAttribute('aria-hidden', 'true');
+      fileHost.style.cssText = 'position:fixed;width:0;height:0;overflow:hidden;opacity:0;pointer-events:none;';
+      fileHost.innerHTML = `
+        <input id="modal-camera-input" type="file" accept="image/*" capture="environment" />
+        <input id="modal-file-input" type="file" accept="image/*" multiple />
+        <input id="notion-file-input" type="file" accept=".zip,.csv,.tsv,text/csv" />
+        <input id="import-backup-input" type="file" accept=".json,application/json" />
+        <input id="purchase-image-input" type="file" accept="image/*" />
+      `;
+      document.body.appendChild(fileHost);
+      fileHost.addEventListener('change', handlePersistentFileChange);
+    }
+  }
+
+  root.addEventListener('change', async (e) => {
+    const t = e.target;
 
     const action = t.dataset.action;
     if (action === 'item-sort') {
@@ -4098,6 +4115,8 @@ async function initApp() {
     document.addEventListener('visibilitychange', () => {
       if (
         document.visibilityState === 'visible' &&
+        !appState.uploadModal.open &&
+        !appState.settingsModal.open &&
         appState.syncConfig.enabled &&
         appState.syncConfig.token &&
         Date.now() - lastVisibilitySyncAt > 45000

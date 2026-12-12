@@ -727,10 +727,35 @@ export function loadImageFileToPixels(fileOrDataUrl) {
         displayHeight: dh,
       });
     };
-    img.onerror = () => reject(new Error('无法读取该图片文件'));
+    let objectUrl = '';
+    const cleanup = () => {
+      if (objectUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+        objectUrl = '';
+      }
+    };
+    const origOnload = img.onload;
+    img.onload = () => {
+      cleanup();
+      origOnload();
+    };
+    img.onerror = () => {
+      cleanup();
+      reject(new Error('无法读取该图片文件'));
+    };
 
     if (typeof fileOrDataUrl === 'string') {
       img.src = fileOrDataUrl;
+    } else if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        objectUrl = URL.createObjectURL(fileOrDataUrl);
+        img.src = objectUrl;
+      } catch {
+        const reader = new FileReader();
+        reader.onload = () => { img.src = reader.result; };
+        reader.onerror = () => reject(new Error('文件读取失败'));
+        reader.readAsDataURL(fileOrDataUrl);
+      }
     } else {
       const reader = new FileReader();
       reader.onload = () => { img.src = reader.result; };
