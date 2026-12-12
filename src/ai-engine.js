@@ -1252,6 +1252,24 @@ export function buildLookGenerationPrompt(outfit, items, lookOptions = {}) {
   ].filter(Boolean).join('\n');
 }
 
+export function buildCopyableLookPrompt(outfit, items, lookOptions = {}) {
+  const opts = { ...DEFAULT_LOOK_OPTIONS, ...(lookOptions || {}) };
+  const styleLabel = LOOK_STYLE_PRESETS.find(p => p.id === opts.stylePreset)?.label || '极简都市男装';
+  const sceneLabel = LOOK_SCENE_PRESETS.find(p => p.id === opts.scenePreset)?.label || '极简浅灰棚拍';
+  const framingLabel = LOOK_FRAMING_PRESETS.find(p => p.id === opts.framingPreset)?.label || '全身无脸';
+  const list = (items || []).filter(Boolean);
+  const itemsText = list.map((it, i) => `${i + 1}. ${it.name}（${it.category}，${it.color?.name || ''}${it.fabric ? `，${it.fabric}` : ''}）`).join('\n');
+  const extra = String(opts.customPrompt || '').trim();
+  return [
+    `请根据以下单品生成一张高清竖版（3:4）穿搭 Lookbook 效果图：`,
+    `风格：${styleLabel}｜场景：${sceneLabel}｜构图：${framingLabel}`,
+    `搭配单品：`,
+    itemsText,
+    extra ? `额外要求：${extra}` : '',
+    `要求：真实还原每件衣服的颜色、版型与面料质感，自然柔和光线，画面干净无文字无水印。`,
+  ].filter(Boolean).join('\n');
+}
+
 export async function generateOutfitLookImage(outfit, items, apiConfig, lookOptions = {}) {
   if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) {
     throw new Error('请先在设置中配置并启用 Google Gemini API Key，即可一键 AI 生成搭配 Look 效果图');
@@ -1296,7 +1314,12 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
   ])).filter(Boolean);
 
   let lastErr = '';
+  let sawZeroQuota = false;
+  let sawRateLimit = false;
+  let triedCount = 0;
+
   for (const model of candidateModels) {
+    triedCount++;
     try {
       const url = buildStylistGeminiUrl(model, apiConfig.baseUrl);
       const res = await fetch(url, {
@@ -1314,6 +1337,16 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
       });
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        if (res.status === 429) {
+          if (/limit:\s*0|free_tier/i.test(errText)) {
+            sawZeroQuota = true;
+          } else {
+            sawRateLimit = true;
+          }
+          lastErr = parseAiHttpError(res.status, errText, 'gemini');
+          // Continue trying remaining image models (some models have free-tier limit:0 while others may work)
+          continue;
+        }
         lastErr = parseAiHttpError(res.status, errText, 'gemini');
         // Try next candidate model if this model is not found or doesn't support image output
         if (res.status === 404 || res.status === 400 || res.status === 403) continue;
@@ -1327,8 +1360,20 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
       lastErr = `模型 ${model} 未返回图片数据`;
     } catch (err) {
       lastErr = err?.message || '图像生成请求失败';
-      if (/429|配额/.test(lastErr)) throw new Error(lastErr);
     }
+  }
+
+  if (sawZeroQuota && !sawRateLimit) {
+    const e = new Error(
+      `已尝试 ${triedCount} 个图像模型，当前免费版 Gemini Key 的 API 生图配额均为 0（Google 免费层仅开放识图与对话，API 生图需在 Google AI Studio 绑定账单升级 Tier 1）。你也可点「复制提示词」去免费生图后上传。`
+    );
+    e.isZeroQuota = true;
+    throw e;
+  }
+  if (sawRateLimit) {
+    const e = new Error(lastErr || '图像生成请求频率超限（429），请等待 30 秒后重试');
+    e.isRateLimit = true;
+    throw e;
   }
 
   throw new Error(lastErr || '当前 Gemini API Key 暂未开通图像生成模型，你仍可直接手动上传实拍 Look 图');

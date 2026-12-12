@@ -1,7 +1,7 @@
 import { renderGarmentDataUrl, SAMPLE_DROP_PRESETS, renderSampleDropImage } from './garment-art.js';
 import { CATEGORIES, SEASONS, COLOR_FAMILIES, STYLES, OCCASIONS, STARTER_ITEMS, STARTER_OUTFITS } from './starter-data.js';
 import { analyzeImagePixels, buildCutoutDataUrl, recognizeImageFile, recognizeImageItems, prepareHdPhotoDataUrl, matchNamedColor } from './vision-engine.js';
-import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, generateOutfitLookImage, DEFAULT_AI_CONFIG, GEMINI_MODEL_PRESETS, LEGACY_GEMINI_MODELS, LOOK_STYLE_PRESETS, LOOK_SCENE_PRESETS, LOOK_FRAMING_PRESETS, DEFAULT_LOOK_OPTIONS, listGeminiModels, testAiConnection } from './ai-engine.js';
+import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, generateOutfitLookImage, buildCopyableLookPrompt, DEFAULT_AI_CONFIG, GEMINI_MODEL_PRESETS, LEGACY_GEMINI_MODELS, LOOK_STYLE_PRESETS, LOOK_SCENE_PRESETS, LOOK_FRAMING_PRESETS, DEFAULT_LOOK_OPTIONS, listGeminiModels, testAiConnection } from './ai-engine.js';
 import { loadWardrobeState, saveWardrobeState, triggerBackupDownload, parseBackupFile, getCachedImage, setCachedImage } from './storage.js';
 import { renderQrToCanvas } from './qrcode.js';
 import { DEFAULT_SYNC_CONFIG, PUBLIC_APP_URL, buildPairingUrl, consumePairingHash, testGitHubConnection, fetchPrivateImageAsDataUrl, syncWithGitHub } from './github-sync.js';
@@ -903,6 +903,16 @@ async function handleGenerateAiRecLook(idx) {
   }
 }
 
+async function copyLookPromptToClipboard(outfit, items, lookOpts) {
+  const prompt = buildCopyableLookPrompt(outfit, items, lookOpts);
+  try {
+    await navigator.clipboard.writeText(prompt);
+    showToast('已复制 Look 提示词！可直接粘贴到 Gemini / 即梦 / 豆包 免费生图后上传');
+  } catch {
+    window.prompt('复制以下 Look 提示词：', prompt);
+  }
+}
+
 async function handleGenerateThreeAiLooks() {
   if (appState.ai.batchLookBusy) return;
   if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
@@ -922,40 +932,61 @@ async function handleGenerateThreeAiLooks() {
   appState.ai.batchLookBusy = true;
   appState.ai.batchLookDone = 0;
   appState.ai.batchLookTotal = targets.length;
-  targets.forEach((rec, i) => {
-    appState.ai.generatingRecIdx[i] = true;
-    rec.lookError = '';
-  });
+  targets.forEach((rec) => { rec.lookError = ''; });
   render();
-  showToast(`正在并行 AI 生成 ${targets.length} 套 Look 效果图…`);
+  showToast(`开始依次 AI 生成 ${targets.length} 套 Look 效果图（智能限流防 429）…`);
 
   let okCount = 0;
   let lastErr = '';
+  let stoppedForZeroQuota = false;
   const lookOpts = { ...DEFAULT_LOOK_OPTIONS, ...(appState.ai.lookOpts || {}) };
 
   try {
-    await Promise.allSettled(
-      targets.map(async (rec, i) => {
+    for (let i = 0; i < targets.length; i++) {
+      const rec = targets[i];
+      appState.ai.generatingRecIdx[i] = true;
+      render();
+      try {
+        let res;
         try {
-          const res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts);
-          rec.imageDataUrl = res.dataUrl;
-          rec.aiGeneratedLook = true;
-          rec.lookModel = res.model;
-          okCount++;
-        } catch (err) {
-          rec.lookError = err?.message || '生成失败';
-          lastErr = rec.lookError;
-        } finally {
-          delete appState.ai.generatingRecIdx[i];
-          appState.ai.batchLookDone++;
-          render();
+          res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts);
+        } catch (firstErr) {
+          if (firstErr?.isRateLimit && !firstErr?.isZeroQuota) {
+            await new Promise(r => setTimeout(r, 3500));
+            res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts);
+          } else {
+            throw firstErr;
+          }
         }
-      })
-    );
+        rec.imageDataUrl = res.dataUrl;
+        rec.aiGeneratedLook = true;
+        rec.lookModel = res.model;
+        okCount++;
+      } catch (err) {
+        rec.lookError = err?.message || '生成失败';
+        lastErr = rec.lookError;
+        if (err?.isZeroQuota) {
+          stoppedForZeroQuota = true;
+          delete appState.ai.generatingRecIdx[i];
+          break;
+        }
+      } finally {
+        delete appState.ai.generatingRecIdx[i];
+        appState.ai.batchLookDone++;
+        render();
+      }
+      // Small spacing between consecutive image generations to avoid RPM burst 429
+      if (i < targets.length - 1) {
+        await new Promise(r => setTimeout(r, 1200));
+      }
+    }
+
     if (okCount === targets.length) {
-      showToast(`已快速生成全部 ${okCount} 套 AI Look 效果图！点击「存入搭配库」即可带图入库`);
+      showToast(`已生成全部 ${okCount} 套 AI Look 效果图！点击「带 Look 存入搭配库」即可入库`);
     } else if (okCount > 0) {
       showToast(`已完成 ${okCount}/${targets.length} 套 Look（部分失败：${lastErr}）`, 'warning');
+    } else if (stoppedForZeroQuota) {
+      showToast(lastErr, 'error');
     } else {
       showToast(lastErr || '3 套 Look 生成失败，请检查 Gemini API Key 或网络', 'error');
     }
@@ -2017,6 +2048,9 @@ function renderStudioView() {
                   <span>${st.lookBusy ? 'AI 生成中…' : (st.imageDataUrl ? '重新生成 Look' : 'AI 生成 Look')}</span>
                 </button>
               </div>
+              <button type="button" class="w-full text-center text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)] underline-offset-2 hover:underline pt-0.5" data-action="copy-studio-look-prompt">
+                免费 Key 无 API 生图额度？点此一键复制 Look 提示词去外部免费生图
+              </button>
             </div>
 
             <button type="button" class="btn-primary w-full py-2.5 touch-target" data-action="studio-save">${st.editingOutfitId ? '保存修改到搭配库' : '保存至搭配库并建立关联'}</button>
@@ -2189,6 +2223,7 @@ function renderAiView() {
                     ${ICONS.sparkles}
                     <span>${isGen ? '生成中…' : (hasLook ? '重生成 Look' : '生成这套 Look')}</span>
                   </button>
+                  <button type="button" class="btn-secondary !py-1.5" data-action="copy-rec-look-prompt" data-idx="${idx}">复制提示词</button>
                   <button type="button" class="btn-secondary !py-1.5" data-action="ai-to-studio" data-idx="${idx}">工作台微调</button>
                   <button type="button" class="btn-primary !py-1.5" data-action="ai-save-rec" data-idx="${idx}">${hasLook ? '带 Look 存入搭配库' : '存入搭配库'}</button>
                 </div>
@@ -4125,6 +4160,24 @@ function bindEvents() {
     }
     if (action === 'ai-gen-rec-look') {
       handleGenerateAiRecLook(Number(btn.dataset.idx));
+      return;
+    }
+    if (action === 'copy-studio-look-prompt') {
+      const items = appState.studio.itemIds.map(id => getItemById(id)).filter(Boolean);
+      if (!items.length) {
+        showToast('请先在搭配台画布中添加单品再复制提示词', 'warning');
+        return;
+      }
+      copyLookPromptToClipboard(
+        { name: appState.studio.name, style: appState.studio.style, occasion: appState.studio.occasion },
+        items,
+        appState.studio.lookOpts
+      );
+      return;
+    }
+    if (action === 'copy-rec-look-prompt') {
+      const rec = appState.ai.recResults[Number(btn.dataset.idx)];
+      if (rec) copyLookPromptToClipboard(rec, rec.items, appState.ai.lookOpts);
       return;
     }
     if (action === 'ai-save-rec') {
