@@ -10741,7 +10741,7 @@ function renderSettingsModal() {
               <div class="mt-2 space-y-2.5">
                 <p class="leading-relaxed">腾讯云画完图返回的是 12 小时临时链接，浏览器安全策略会拦截网页直接把图抓到本地永久保存。部署一个你自己的免费 Cloudflare Worker（每天 10 万次免费，不存 Key 不存图），把生成的 <code class="px-1 rounded bg-[var(--content,var(--background))]">https://xxx.workers.dev</code> 填到上方「生图反代地址」即可永久保存超清图。</p>
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/eugene725/atelier-wardrobe/tree/main/cf-worker" target="_blank" rel="noopener noreferrer" class="btn-primary !py-1.5 !px-3 text-xs">⚡ 一键部署到 Cloudflare Workers →</a>
+                  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/eugene725/atelier-wardrobe" target="_blank" rel="noopener noreferrer" class="btn-primary !py-1.5 !px-3 text-xs">⚡ 一键部署到 Cloudflare Workers →</a>
                   <button type="button" class="btn-secondary !py-1 !px-2.5 text-[11px]" data-action="copy-cf-worker-code">或手动复制 Worker 代码</button>
                 </div>
                 <pre class="p-2.5 rounded-lg bg-[var(--content,var(--background))] border border-[var(--border)] overflow-x-auto text-[11px] leading-relaxed text-[var(--foreground)]"><code>${uiEsc(HUNYUAN_CF_WORKER_SNIPPET)}</code></pre>
