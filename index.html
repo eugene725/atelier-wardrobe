@@ -4795,6 +4795,16 @@ async function parseNotionZipFile(file) {
 
 
 // --- app.js ---
+const STARTER_ITEM_ID_SET = new Set(STARTER_ITEMS.map(i => i.id));
+const STARTER_OUTFIT_ID_SET = new Set(STARTER_OUTFITS.map(o => o.id));
+
+function buildStarterTombstones(ts = new Date().toISOString()) {
+  const map = {};
+  for (const id of STARTER_ITEM_ID_SET) map[id] = ts;
+  for (const id of STARTER_OUTFIT_ID_SET) map[id] = ts;
+  return map;
+}
+
 function uiEsc(val) {
   return String(val ?? '')
     .replace(/&/g, '&amp;')
@@ -4883,6 +4893,7 @@ const appState = {
   items: [],
   outfits: [],
   deletedIds: {},
+  starterPurgedV1: false,
   updatedAt: '',
   themeMode: 'auto',
   apiConfig: { enabled: false, provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', apiKey: '' },
@@ -4909,7 +4920,7 @@ const appState = {
 
   studio: {
     editingOutfitId: null,
-    itemIds: ['item_blazer_02', 'item_tee_06', 'item_trousers_08', 'item_loafer_12'],
+    itemIds: [],
     temperature: 18,
     occasion: '日常通勤',
     name: '',
@@ -5190,6 +5201,7 @@ function persistState(triggerCloud = true) {
     outfits: appState.outfits,
     deletedIds: appState.deletedIds,
     updatedAt: appState.updatedAt,
+    starterPurgedV1: appState.starterPurgedV1,
     apiConfig: appState.apiConfig,
     syncConfig: appState.syncConfig,
   });
@@ -5716,6 +5728,22 @@ function renderItemCard(item) {
 }
 
 function renderItemsGridContent() {
+  if (appState.items.length === 0) {
+    return `
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-8 sm:p-10 text-center space-y-3">
+        <p class="text-base font-semibold text-[var(--foreground)]">你的电子衣橱已清空，等待导入个人衣物</p>
+        <p class="text-xs sm:text-sm text-[var(--muted-foreground)] max-w-md mx-auto leading-relaxed">
+          支持一键导入 Notion 导出压缩包（.zip / .csv，自动关联搭配与图片）、粘贴表格文本，或直接拍照 / 拖入单品照片智能识别建档。
+        </p>
+        <div class="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+          <button type="button" class="btn-primary touch-target" data-action="open-upload" data-tab="notion">${ICONS.upload}<span>从 Notion 导入</span></button>
+          <button type="button" class="btn-secondary touch-target" data-action="open-upload" data-tab="photo">${ICONS.camera}<span>拍照 / 识图添加</span></button>
+          <button type="button" class="btn-secondary touch-target" data-action="open-settings">${ICONS.cloud}<span>云端同步设置</span></button>
+        </div>
+      </div>
+    `;
+  }
+
   const filtered = getFilteredItems();
   if (!filtered.length) {
     return `
@@ -5889,6 +5917,19 @@ function renderOutfitCard(outfit) {
 function renderOutfitsGridContent() {
   const filtered = getFilteredOutfits();
   if (!filtered.length) {
+    if (appState.outfits.length === 0) {
+      return `
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-10 text-center space-y-3">
+          <p class="text-sm font-medium text-[var(--foreground)]">搭配库暂无方案，先导入单品或从 Notion 同步搭配</p>
+          <p class="text-xs text-[var(--muted-foreground)]">支持直接导入 Notion 搭配与关联单品表，或在搭配工作台与 AI 造型师中快速生成。</p>
+          <div class="flex flex-wrap items-center justify-center gap-2 pt-2">
+            <button type="button" class="btn-primary" data-action="open-upload" data-tab="notion">${ICONS.upload}<span>从 Notion 导入</span></button>
+            <button type="button" class="btn-secondary" data-action="go-studio">打开搭配台</button>
+            <button type="button" class="btn-secondary" data-action="go-ai">${ICONS.sparkles}<span>AI 生成搭配</span></button>
+          </div>
+        </div>
+      `;
+    }
     return `
       <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-10 text-center space-y-3">
         <p class="text-sm font-medium text-[var(--foreground)]">暂无符合条件的搭配方案</p>
@@ -7218,10 +7259,10 @@ function renderSettingsModal() {
               <input id="import-backup-input" type="file" accept=".json,application/json" class="hidden" />
             </label>
             ${appState.settingsModal.confirmReset ? `
-              <button type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--error)] text-white" data-action="confirm-reset-starter">确认重置为 14 件示例衣橱</button>
-              <button type="button" class="btn-secondary" data-action="cancel-reset-starter">取消</button>
+              <button type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--error)] text-white" data-action="confirm-clear-wardrobe">确认清空全部单品与搭配</button>
+              <button type="button" class="btn-secondary" data-action="cancel-clear-wardrobe">取消</button>
             ` : `
-              <button type="button" class="btn-secondary text-[var(--error)]" data-action="ask-reset-starter">恢复初始示例</button>
+              <button type="button" class="btn-secondary text-[var(--error)]" data-action="ask-clear-wardrobe">清空衣橱数据</button>
             `}
           </div>
         </div>
@@ -8110,24 +8151,36 @@ function bindEvents() {
       showToast('已导出 JSON 备份文件');
       return;
     }
-    if (action === 'ask-reset-starter') {
+    if (action === 'ask-clear-wardrobe') {
       appState.settingsModal.confirmReset = true;
       render();
       return;
     }
-    if (action === 'cancel-reset-starter') {
+    if (action === 'cancel-clear-wardrobe') {
       appState.settingsModal.confirmReset = false;
       render();
       return;
     }
-    if (action === 'confirm-reset-starter') {
-      appState.items = structuredClone(STARTER_ITEMS);
-      appState.outfits = structuredClone(STARTER_OUTFITS);
-      appState.deletedIds = {};
+    if (action === 'confirm-clear-wardrobe') {
+      const now = touchNow();
+      const nextDeleted = { ...(appState.deletedIds || {}), ...buildStarterTombstones(now) };
+      for (const it of appState.items) {
+        if (it?.id) nextDeleted[it.id] = now;
+      }
+      for (const o of appState.outfits) {
+        if (o?.id) nextDeleted[o.id] = now;
+      }
+      appState.items = [];
+      appState.outfits = [];
+      appState.deletedIds = nextDeleted;
+      appState.studio.itemIds = [];
+      appState.selectedItemId = null;
+      appState.selectedOutfitId = null;
+      appState.starterPurgedV1 = true;
       appState.settingsModal.confirmReset = false;
       appState.settingsModal.open = false;
       persistState();
-      showToast('已重置为初始 14 件示例衣橱');
+      showToast('已清空全部衣橱数据');
       render();
       return;
     }
@@ -8508,17 +8561,54 @@ async function initApp() {
   applyThemeMode(appState.themeMode);
 
   const saved = await loadWardrobeState();
-  if (saved && Array.isArray(saved.items) && saved.items.length > 0) {
+  if (saved && Array.isArray(saved.items)) {
+    const nowIso = new Date().toISOString();
     appState.items = saved.items;
     appState.outfits = Array.isArray(saved.outfits) ? saved.outfits : [];
-    if (saved.deletedIds && typeof saved.deletedIds === 'object') appState.deletedIds = saved.deletedIds;
+    if (Array.isArray(saved.deletedIds)) {
+      const baseTs = saved.updatedAt || nowIso;
+      appState.deletedIds = Object.fromEntries(saved.deletedIds.filter(Boolean).map(id => [String(id), baseTs]));
+    } else if (saved.deletedIds && typeof saved.deletedIds === 'object') {
+      appState.deletedIds = { ...saved.deletedIds };
+    } else {
+      appState.deletedIds = {};
+    }
     if (saved.updatedAt) appState.updatedAt = saved.updatedAt;
     if (saved.apiConfig) appState.apiConfig = { ...appState.apiConfig, ...saved.apiConfig };
     if (saved.syncConfig) appState.syncConfig = { ...DEFAULT_SYNC_CONFIG, ...saved.syncConfig };
+    appState.starterPurgedV1 = Boolean(saved.starterPurgedV1);
+
+    if (!appState.starterPurgedV1) {
+      appState.items = appState.items.filter(it => it && !STARTER_ITEM_ID_SET.has(it.id));
+      const keptItemIds = new Set(appState.items.map(it => it.id));
+      appState.outfits = appState.outfits
+        .filter(o => o && !STARTER_OUTFIT_ID_SET.has(o.id))
+        .map(o => ({
+          ...o,
+          itemIds: (o.itemIds || []).filter(id => keptItemIds.has(id) && !STARTER_ITEM_ID_SET.has(id)),
+        }))
+        .filter(o => o.itemIds.length > 0);
+      appState.studio.itemIds = (appState.studio.itemIds || []).filter(id => keptItemIds.has(id) && !STARTER_ITEM_ID_SET.has(id));
+      const starterTombs = buildStarterTombstones(nowIso);
+      for (const [id, ts] of Object.entries(starterTombs)) {
+        const existingTs = appState.deletedIds[id];
+        if (!existingTs || Date.parse(ts) > Date.parse(existingTs)) {
+          appState.deletedIds[id] = ts;
+        }
+      }
+      appState.updatedAt = nowIso;
+      appState.starterPurgedV1 = true;
+      persistState(false);
+    }
   } else {
-    appState.items = structuredClone(STARTER_ITEMS);
-    appState.outfits = structuredClone(STARTER_OUTFITS);
+    const nowIso = new Date().toISOString();
+    appState.items = [];
+    appState.outfits = [];
+    appState.deletedIds = buildStarterTombstones(nowIso);
+    appState.updatedAt = nowIso;
+    appState.starterPurgedV1 = true;
     appState.syncConfig = { ...DEFAULT_SYNC_CONFIG };
+    persistState(false);
   }
 
   const paired = consumePairingHash();

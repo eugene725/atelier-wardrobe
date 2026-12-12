@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { analyzeImagePixels } from '../src/vision-engine.js';
+import { STARTER_ITEMS, STARTER_OUTFITS } from '../src/starter-data.js';
+import {
+  scoreOutfit,
+  generateSmartOutfits,
+  planCapsulePacking,
+  auditWardrobe,
+  simulatePurchase,
+  askStylist,
+} from '../src/ai-engine.js';
+import { encodeQrMatrix } from '../src/qrcode.js';
+import { parseNotionCsvAndTsv } from '../src/notion-importer.js';
+import { mergeWardrobeStates, buildPairingUrl } from '../src/github-sync.js';
+
+function createCanvasBuffer(w, h, bgRgb) {
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = bgRgb[0];
+    data[i * 4 + 1] = bgRgb[1];
+    data[i * 4 + 2] = bgRgb[2];
+    data[i * 4 + 3] = 255;
+  }
+  return data;
+}
+
+function paintRect(data, w, h, x0, y0, x1, y1, rgb) {
+  for (let y = Math.max(0, Math.round(y0)); y <= Math.min(h - 1, Math.round(y1)); y++) {
+    for (let x = Math.max(0, Math.round(x0)); x <= Math.min(w - 1, Math.round(x1)); x++) {
+      const p = (y * w + x) * 4;
+      data[p] = rgb[0];
+      data[p + 1] = rgb[1];
+      data[p + 2] = rgb[2];
+      data[p + 3] = 255;
+    }
+  }
+}
+
+function paintTrapezoid(data, w, h, y0, y1, topW, botW, rgb) {
+  const cx = w * 0.5;
+  for (let y = Math.round(y0); y <= Math.round(y1); y++) {
+    const t = (y - y0) / Math.max(1, y1 - y0);
+    const hw = (topW + (botW - topW) * t) * 0.5;
+    paintRect(data, w, h, cx - hw, y, cx + hw, y, rgb);
+  }
+}
+
+console.log('--- Running Vision CV Engine Tests ---');
+
+// 1. Jeans with clear leg split
+{
+  const w = 160, h = 200;
+  const buf = createCanvasBuffer(w, h, [245, 243, 238]);
+  // Waist & hips
+  paintRect(buf, w, h, 46, 24, 114, 88, [76, 107, 145]);
+  // Left & right legs separated by center background gap
+  paintRect(buf, w, h, 44, 88, 72, 180, [76, 107, 145]);
+  paintRect(buf, w, h, 88, 88, 116, 180, [76, 107, 145]);
+
+  const res = analyzeImagePixels(buf, w, h, 'item_01.png');
+  assert.equal(res.category, '下装', `Expected 下装 for trouser silhouette, got ${res.category}`);
+  assert.equal(res.color.family, '蓝丹宁', `Expected 蓝丹宁, got ${res.color.family}`);
+  assert.equal(res.cutoutReliable, true);
+  console.log('PASS: Jeans leg-split silhouette + denim color extraction');
+}
+
+// 2. Wide sneaker silhouette
+{
+  const w = 160, h = 160;
+  const buf = createCanvasBuffer(w, h, [215, 212, 206]);
+  paintRect(buf, w, h, 24, 52, 136, 108, [242, 236, 225]);
+
+  const res = analyzeImagePixels(buf, w, h, 'white_trainer.png');
+  assert.equal(res.category, '鞋履', `Expected 鞋履 for wide shoe box, got ${res.category}`);
+  assert.equal(res.color.family, '中性色');
+  console.log('PASS: Wide sneaker silhouette + neutral ivory detection');
+}
+
+// 3. A-line pleated skirt without leg split
+{
+  const w = 160, h = 200;
+  const buf = createCanvasBuffer(w, h, [246, 244, 240]);
+  paintTrapezoid(buf, w, h, 35, 172, 50, 114, [136, 156, 135]);
+
+  const res = analyzeImagePixels(buf, w, h, 'sage_skirt.png');
+  assert.equal(res.category, '下装', `Expected 下装 for skirt, got ${res.category}`);
+  assert.equal(res.subCategory, '半身裙');
+  assert.equal(res.color.name, '鼠尾草绿');
+  console.log('PASS: A-line skirt trapezoid + sage green detection');
+}
+
+// 4. Striped sky-blue shirt with sleeves
+{
+  const w = 160, h = 200;
+  const buf = createCanvasBuffer(w, h, [246, 244, 240]);
+  // Sleeves + torso
+  paintRect(buf, w, h, 20, 44, 140, 116, [159, 192, 220]);
+  paintRect(buf, w, h, 46, 36, 114, 162, [159, 192, 220]);
+  // Vertical white stripes inside torso/sleeves
+  for (let x = 28; x <= 132; x += 12) {
+    const yEnd = (x >= 48 && x <= 112) ? 160 : 114;
+    paintRect(buf, w, h, x, 46, x + 2, yEnd, [248, 250, 252]);
+  }
+
+  const res = analyzeImagePixels(buf, w, h, 'sky_striped_shirt.png');
+  assert.equal(res.category, '上装');
+  assert.equal(res.pattern, '条纹', `Expected 条纹, got ${res.pattern}`);
+  assert.ok(res.seasons.includes('春') && res.seasons.includes('夏'));
+  console.log('PASS: Striped sky-blue shirt pattern + season inference');
+}
+
+// 5. Burgundy wool coat
+{
+  const w = 160, h = 200;
+  const buf = createCanvasBuffer(w, h, [246, 244, 240]);
+  paintRect(buf, w, h, 18, 30, 142, 120, [116, 38, 50]);
+  paintRect(buf, w, h, 42, 24, 118, 180, [116, 38, 50]);
+
+  const res = analyzeImagePixels(buf, w, h, 'burgundy_wool_coat.png');
+  assert.equal(res.category, '外套');
+  assert.ok(res.seasons.includes('冬'));
+  assert.ok(res.warmth >= 4);
+  console.log('PASS: Burgundy wool coat outerwear + winter inference');
+}
+
+console.log('\n--- Running AI Styling Engine Tests ---');
+
+// 6. Scoring discrimination (neutral/earthy coherent vs clashing/thermal mismatch)
+{
+  const winterItems = [
+    STARTER_ITEMS.find(i => i.id === 'item_puffer_03'),
+    STARTER_ITEMS.find(i => i.id === 'item_knit_05'),
+    STARTER_ITEMS.find(i => i.id === 'item_trousers_08'),
+    STARTER_ITEMS.find(i => i.id === 'item_sneaker_13'),
+  ];
+  const summerItems = [
+    STARTER_ITEMS.find(i => i.id === 'item_tee_06'),
+    STARTER_ITEMS.find(i => i.id === 'item_skirt_10'),
+    STARTER_ITEMS.find(i => i.id === 'item_sneaker_13'),
+  ];
+  const winterAt5C = scoreOutfit(winterItems, { temperature: 5, occasion: '日常通勤', wardrobe: STARTER_ITEMS });
+  const summerAt5C = scoreOutfit(summerItems, { temperature: 5, occasion: '日常通勤', wardrobe: STARTER_ITEMS });
+  assert.ok(winterAt5C.total > summerAt5C.total + 15, `Winter outfit (${winterAt5C.total}) should decisively beat summer outfit (${summerAt5C.total}) at 5C`);
+  console.log(`PASS: Thermal scoring (${winterAt5C.total} vs ${summerAt5C.total} at 5C)`);
+}
+
+// 7. Smart outfit recommendation constraints
+{
+  const coldRecs = generateSmartOutfits(STARTER_ITEMS, { temperature: 3, occasion: '日常通勤', limit: 3 });
+  assert.equal(coldRecs.length, 3);
+  assert.ok(coldRecs[0].items.some(i => i.category === '外套'), '3C recommendation must include outerwear');
+
+  const hotRecs = generateSmartOutfits(STARTER_ITEMS, { temperature: 31, occasion: '周末漫步', limit: 3 });
+  assert.ok(hotRecs.length >= 1);
+  assert.ok(!hotRecs[0].items.some(i => i.warmth >= 4), '31C recommendation must not include heavy winter gear');
+
+  const dressRecs = generateSmartOutfits(STARTER_ITEMS, { temperature: 18, mustIncludeItemId: 'item_dress_11', limit: 2 });
+  assert.ok(dressRecs.length >= 1);
+  assert.ok(dressRecs.every(r => r.itemIds.includes('item_dress_11')), 'Must-include filter respected');
+  console.log('PASS: Smart recommendation temperature & must-include constraints');
+}
+
+// 8. Capsule Travel Packing
+{
+  const pack = planCapsulePacking(STARTER_ITEMS, { days: 5, tempMin: 10, tempMax: 20, occasion: '差旅出行' });
+  assert.ok(pack.capsuleItems.length >= 4 && pack.capsuleItems.length <= 9, `Compact capsule expected, got ${pack.capsuleItems.length}`);
+  assert.equal(pack.dailyPlan.length, 5);
+  const capsuleIdSet = new Set(pack.capsuleItems.map(i => i.id));
+  for (const day of pack.dailyPlan) {
+    assert.ok(day.itemIds.every(id => capsuleIdSet.has(id)), 'Every daily item must belong to capsule');
+  }
+  console.log(`PASS: 5-day capsule packing (${pack.capsuleItems.length} items, ${pack.stats.luggageSavedPct}% saved)`);
+}
+
+// 9. Wardrobe Audit & Pre-Purchase Simulator
+{
+  const audit = auditWardrobe(STARTER_ITEMS, STARTER_OUTFITS);
+  assert.ok(audit.underwornItems.some(i => i.id === 'item_dress_11'));
+  assert.ok(audit.underwornItems.some(i => i.id === 'item_knit_07'));
+  assert.ok(audit.gaps.length >= 1);
+
+  const dupCheck = simulatePurchase(STARTER_ITEMS, {
+    name: '黑色羊毛西装外套',
+    category: '外套',
+    subCategory: '西装外套',
+    color: { name: '炭黑', hex: '#28292D', family: '中性色', tone: 'neutral' },
+    warmth: 3,
+    style: '极简通勤',
+  });
+  assert.equal(dupCheck.redundancyRisk, '高', 'Duplicate black blazer should flag high redundancy');
+  console.log(`PASS: Audit (${audit.underwornItems.length} underworn, ${audit.gaps.length} gaps) & Purchase redundancy detection`);
+}
+
+// 10. Natural language stylist router
+{
+  const chatRes = await askStylist('明天 8 度下雨见客户穿什么？', STARTER_ITEMS, STARTER_OUTFITS);
+  assert.ok(chatRes.recommendedOutfits.length >= 1);
+  const packChat = await askStylist('帮我规划 4 天差旅打包清单', STARTER_ITEMS, STARTER_OUTFITS);
+  assert.ok(packChat.packingResult && packChat.packingResult.dailyPlan.length === 4);
+  console.log('PASS: Natural language stylist multi-intent routing');
+}
+
+console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
+
+// 11. ISO/IEC 18004 QR Code Matrix Encoding
+{
+  const shortUrl = 'https://eugene725.github.io/atelier-wardrobe/#sync=eyJvIjoiZXVnZW5lNzI1In0';
+  const matShort = encodeQrMatrix(shortUrl);
+  assert.ok(Array.isArray(matShort) && matShort.length >= 21, 'QR matrix should be >= 21x21');
+  assert.equal(matShort.length, matShort[0].length, 'QR matrix must be square');
+  assert.equal((matShort.length - 17) % 4, 0, 'QR dimension must satisfy 4*version+17');
+  // Top-left finder pattern center (3,3) and outer ring (0,0..6) must be dark (1)
+  assert.equal(matShort[0][0], 1);
+  assert.equal(matShort[3][3], 1);
+  assert.equal(matShort[0][6], 1);
+  assert.equal(matShort[1][1], 0);
+  // Top-right & bottom-left finder centers
+  const N = matShort.length;
+  assert.equal(matShort[3][N - 4], 1);
+  assert.equal(matShort[N - 4][3], 1);
+
+  const longPairingUrl = buildPairingUrl({
+    owner: 'eugene725',
+    repo: 'atelier-wardrobe-data',
+    branch: 'main',
+    token: 'demo_pat_for_qr_matrix_unit_test_only_1234567890_abcdefghijklmnopqrstuv',
+  });
+  const matLong = encodeQrMatrix(longPairingUrl);
+  assert.ok(matLong.length >= 37 && (matLong.length - 17) % 4 === 0, `Long pairing URL should encode into higher QR version cleanly, got ${matLong.length}`);
+  console.log(`PASS: QR encoder (${N}x${N} short, ${matLong.length}x${matLong.length} token pairing URL)`);
+}
+
+// 12. Notion CSV / TSV & Link Stripping + Relations Importer
+{
+  const sampleCsv = [
+    'Name,Category,Color,Season,Brand,Price,Related Outfits,Wear Count',
+    '"羊绒高领打底衫 (https://www.notion.so/abcdef123456)",Tops,Oatmeal,"秋, 冬",Theory,¥1680,"通勤极简 Look (https://www.notion.so/look99)",5',
+    '"直筒深蓝牛仔裤",Bottoms,Navy,"春, 秋, 冬",COS,890,"通勤极简 Look, 周末出游",8',
+  ].join('\n');
+  const csvRes = parseNotionCsvAndTsv(sampleCsv);
+  assert.equal(csvRes.tableKind, 'items');
+  assert.equal(csvRes.items.length, 2);
+  assert.equal(csvRes.items[0].name, '羊绒高领打底衫', 'Notion URL suffix must be stripped cleanly');
+  assert.equal(csvRes.items[0].category, '上装');
+  assert.equal(csvRes.items[1].category, '下装');
+  assert.equal(csvRes.outfits.length, 2, 'Should construct 2 linked outfits from relation column');
+  assert.equal(csvRes.outfits[0].name, '通勤极简 Look');
+  assert.equal(csvRes.outfits[0].itemIds.length, 2);
+
+  const sampleTsv = [
+    '搭配名称\t适用场合\t适穿季节\t包含单品',
+    '周五晚宴造型\t约会聚会\t春、秋\t羊绒高领打底衫 (https://notion.so/123), 直筒深蓝牛仔裤',
+  ].join('\n');
+  const tsvRes = parseNotionCsvAndTsv(sampleTsv);
+  assert.equal(tsvRes.tableKind, 'outfits');
+  assert.equal(tsvRes.outfits.length, 1);
+  assert.deepEqual(tsvRes.outfits[0].itemNames, ['羊绒高领打底衫', '直筒深蓝牛仔裤']);
+  console.log('PASS: Notion CSV/TSV parser, link stripper & outfit relation linker');
+}
+
+// 13. Cloud Bidirectional Merge & Tombstone Conflict Resolution
+{
+  const localState = {
+    updatedAt: '2026-12-12T08:00:00.000Z',
+    items: [
+      { id: 'item_shared', name: '本地新版风衣', updatedAt: '2026-12-12T08:05:00.000Z' },
+      { id: 'item_stale_del', name: '远端已删衬衫', updatedAt: '2026-12-11T10:00:00.000Z' },
+      { id: 'item_phone_only', name: '电脑新增大衣', updatedAt: '2026-12-12T07:50:00.000Z' },
+    ],
+    outfits: [
+      { id: 'o_1', name: '通勤Look', itemIds: ['item_shared', 'item_phone_only'], updatedAt: '2026-12-12T08:00:00.000Z' },
+    ],
+    deletedIds: { item_local_deleted: '2026-12-12T08:01:00.000Z' },
+  };
+  const remoteState = {
+    updatedAt: '2026-12-12T08:03:00.000Z',
+    items: [
+      { id: 'item_shared', name: '手机旧版风衣', updatedAt: '2026-12-12T07:00:00.000Z' },
+      { id: 'item_local_deleted', name: '手机还未删的旧裙子', updatedAt: '2026-12-12T06:00:00.000Z' },
+      { id: 'item_mobile_new', name: '手机逛街新买针织', updatedAt: '2026-12-12T08:02:00.000Z' },
+    ],
+    outfits: [],
+    deletedIds: { item_stale_del: '2026-12-12T08:00:00.000Z' },
+  };
+  const merged = mergeWardrobeStates(localState, remoteState);
+  const ids = merged.items.map(i => i.id);
+  assert.equal(merged.items.find(i => i.id === 'item_shared').name, '本地新版风衣', 'Newer timestamp wins field merge');
+  assert.ok(ids.includes('item_phone_only'), 'Local-only addition survives');
+  assert.ok(ids.includes('item_mobile_new'), 'Remote-only addition merges');
+  assert.ok(!ids.includes('item_stale_del'), 'Newer remote tombstone deletes older local item');
+  assert.ok(!ids.includes('item_local_deleted'), 'Newer local tombstone deletes older remote item');
+  console.log('PASS: Bidirectional merge & timestamped tombstone conflict resolution');
+}
+
+// 14. Starter Tombstone Purge During Cloud Merge Preserves User/Notion Items
+{
+  const staleStarterLocal = {
+    updatedAt: '2026-12-12T08:00:00.000Z',
+    items: [
+      ...STARTER_ITEMS.map(it => ({ ...it })),
+      { id: 'item_user_notion_1', name: 'Notion 导入亚麻西装', updatedAt: '2026-12-12T08:10:00.000Z' },
+    ],
+    outfits: [
+      ...STARTER_OUTFITS.map(o => ({ ...o })),
+    ],
+    deletedIds: {},
+  };
+  const purgeTs = '2026-12-12T09:56:00.000Z';
+  const purgedRemote = {
+    updatedAt: purgeTs,
+    items: [],
+    outfits: [],
+    deletedIds: Object.fromEntries([
+      ...STARTER_ITEMS.map(i => [i.id, purgeTs]),
+      ...STARTER_OUTFIT_ID_OR_STARTER(),
+    ]),
+  };
+  function STARTER_OUTFIT_ID_OR_STARTER() {
+    return STARTER_OUTFITS.map(o => [o.id, purgeTs]);
+  }
+  const merged = mergeWardrobeStates(staleStarterLocal, purgedRemote);
+  assert.equal(merged.items.length, 1, 'Only user/Notion item remains after starter tombstone merge');
+  assert.equal(merged.items[0].id, 'item_user_notion_1');
+  assert.equal(merged.outfits.length, 0, 'All starter outfits are purged');
+  console.log('PASS: Starter tombstone purge preserves user/Notion items');
+}
+
+console.log('\nALL 14 TESTS PASSED!');

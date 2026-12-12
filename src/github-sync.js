@@ -1,0 +1,388 @@
+// GitHub Private Repo Cloud Sync Engine (wardrobe.json + images/<id>.png)
+// Pure mergeWardrobeStates() works in both browser and Node.js unit tests.
+
+export const DEFAULT_SYNC_CONFIG = {
+  enabled: false,
+  owner: 'eugene725',
+  repo: 'atelier-wardrobe-data',
+  branch: 'main',
+  token: '',
+  lastSyncedAt: '',
+  lastSha: '',
+};
+
+export const PUBLIC_APP_URL = 'https://eugene725.github.io/atelier-wardrobe/';
+
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function base64ToUtf8(b64) {
+  const clean = (b64 || '').replace(/\s+/g, '');
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function dataUrlToBase64Body(dataUrl) {
+  const idx = (dataUrl || '').indexOf(',');
+  return idx >= 0 ? dataUrl.slice(idx + 1) : '';
+}
+
+function stampMs(obj) {
+  const t = Date.parse(obj?.updatedAt || obj?.createdAt || 0);
+  return Number.isFinite(t) ? t : 0;
+}
+
+function extractTombstoneEntries(raw, fallbackIso) {
+  const out = [];
+  if (!raw) return out;
+  if (Array.isArray(raw)) {
+    for (const id of raw) {
+      if (id) out.push([id, fallbackIso || '9999-12-31T23:59:59.999Z']);
+    }
+  } else if (typeof raw === 'object') {
+    for (const [id, ts] of Object.entries(raw)) {
+      if (id) out.push([id, typeof ts === 'string' && ts ? ts : (fallbackIso || '9999-12-31T23:59:59.999Z')]);
+    }
+  }
+  return out;
+}
+
+export function mergeWardrobeStates(localState, remoteState) {
+  const l = localState || { items: [], outfits: [], deletedIds: {} };
+  const r = remoteState || { items: [], outfits: [], deletedIds: {} };
+
+  const deletedMap = new Map();
+  for (const [id, ts] of [
+    ...extractTombstoneEntries(r.deletedIds, r.updatedAt),
+    ...extractTombstoneEntries(l.deletedIds, l.updatedAt),
+  ]) {
+    const prev = deletedMap.get(id);
+    if (!prev || Date.parse(ts) > Date.parse(prev)) {
+      deletedMap.set(id, ts);
+    }
+  }
+
+  const isDeletedAtTime = (row) => {
+    const delTs = deletedMap.get(row.id);
+    if (!delTs) return false;
+    const delMs = Date.parse(delTs);
+    const rowMs = stampMs(row);
+    return !Number.isFinite(delMs) || delMs >= rowMs;
+  };
+
+  const mergeCollection = (localArr, remoteArr) => {
+    const map = new Map();
+    for (const row of (remoteArr || [])) {
+      if (!row || !row.id || isDeletedAtTime(row)) continue;
+      map.set(row.id, { ...row });
+    }
+    for (const row of (localArr || [])) {
+      if (!row || !row.id || isDeletedAtTime(row)) continue;
+      const existing = map.get(row.id);
+      if (!existing) {
+        map.set(row.id, { ...row });
+      } else {
+        const lTime = stampMs(row);
+        const rTime = stampMs(existing);
+        if (lTime > rTime) {
+          map.set(row.id, {
+            ...existing,
+            ...row,
+            wearCount: Math.max(row.wearCount || 0, existing.wearCount || 0),
+          });
+        } else if (rTime > lTime) {
+          map.set(row.id, {
+            ...row,
+            ...existing,
+            wearCount: Math.max(row.wearCount || 0, existing.wearCount || 0),
+          });
+        } else {
+          map.set(row.id, {
+            ...existing,
+            ...row,
+            wearCount: Math.max(row.wearCount || 0, existing.wearCount || 0),
+          });
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+  };
+
+  const items = mergeCollection(l.items, r.items);
+  const validItemIds = new Set(items.map(i => i.id));
+  const outfits = mergeCollection(l.outfits, r.outfits)
+    .map(o => ({
+      ...o,
+      itemIds: (o.itemIds || []).filter(id => validItemIds.has(id)),
+    }))
+    .filter(o => o.itemIds.length > 0);
+
+  const boundedDeleted = Object.fromEntries(
+    Array.from(deletedMap.entries())
+      .sort((a, b) => Date.parse(a[1]) - Date.parse(b[1]))
+      .slice(-400)
+  );
+
+  return {
+    schemaVersion: 2,
+    updatedAt: new Date().toISOString(),
+    items,
+    outfits,
+    deletedIds: boundedDeleted,
+  };
+}
+
+export function buildPairingUrl(syncConfig, baseHref = PUBLIC_APP_URL) {
+  const payload = JSON.stringify({
+    o: (syncConfig.owner || '').trim(),
+    r: (syncConfig.repo || '').trim(),
+    b: (syncConfig.branch || 'main').trim(),
+    t: (syncConfig.token || '').trim(),
+  });
+  const b64 = utf8ToBase64(payload).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const cleanBase = baseHref.split('#')[0];
+  return `${cleanBase}#sync=${b64}`;
+}
+
+export function consumePairingHash() {
+  if (typeof window === 'undefined' || !window.location) return null;
+  const hash = window.location.hash || '';
+  if (!hash.startsWith('#sync=')) return null;
+  try {
+    let b64 = hash.slice(6).replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const parsed = JSON.parse(base64ToUtf8(b64));
+    if (parsed && parsed.o && parsed.r && parsed.t) {
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } else {
+        window.location.hash = '';
+      }
+      return {
+        enabled: true,
+        owner: parsed.o,
+        repo: parsed.r,
+        branch: parsed.b || 'main',
+        token: parsed.t,
+      };
+    }
+  } catch {
+    // Malformed hash ignored safely
+  }
+  return null;
+}
+
+async function ghApiFetch(syncConfig, path, options = {}) {
+  const owner = (syncConfig.owner || '').trim();
+  const repo = (syncConfig.repo || '').trim();
+  const token = (syncConfig.token || '').trim();
+  if (!owner || !repo || !token) {
+    throw new Error('请先填写完整的 GitHub 用户名、私有仓库名与 Token');
+  }
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${path}`;
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  return res;
+}
+
+export async function testGitHubConnection(syncConfig) {
+  const res = await ghApiFetch(syncConfig, '');
+  if (!res.ok) {
+    if (res.status === 401) throw new Error('Token 无效或已过期 (401)');
+    if (res.status === 404) throw new Error('仓库不存在或该 Token 无权访问此私有仓库 (404)');
+    throw new Error(`GitHub 连接失败 (${res.status})`);
+  }
+  const info = await res.json();
+  return {
+    fullName: info.full_name,
+    isPrivate: Boolean(info.private),
+    defaultBranch: info.default_branch || 'main',
+  };
+}
+
+async function getRemoteFile(syncConfig, filePath) {
+  const branch = (syncConfig.branch || 'main').trim();
+  const res = await ghApiFetch(syncConfig, `contents/${filePath}?ref=${encodeURIComponent(branch)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`读取远端 ${filePath} 失败 (${res.status})`);
+  return await res.json();
+}
+
+async function putRemoteFile(syncConfig, filePath, base64Content, message, knownSha = '') {
+  const branch = (syncConfig.branch || 'main').trim();
+  let sha = knownSha;
+  if (!sha) {
+    const existing = await getRemoteFile(syncConfig, filePath);
+    if (existing && existing.sha) sha = existing.sha;
+  }
+  const body = {
+    message,
+    content: base64Content,
+    branch,
+    ...(sha ? { sha } : {}),
+  };
+  const res = await ghApiFetch(syncConfig, `contents/${filePath}`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+  return res;
+}
+
+export async function fetchPrivateImageAsDataUrl(syncConfig, imagePath) {
+  if (!imagePath || !syncConfig?.token) return '';
+  try {
+    const file = await getRemoteFile(syncConfig, imagePath);
+    if (!file) return '';
+    if (file.content) {
+      const clean = file.content.replace(/\s+/g, '');
+      const mime = imagePath.endsWith('.png') ? 'image/png' : 'image/jpeg';
+      return `data:${mime};base64,${clean}`;
+    }
+    if (file.git_url) {
+      const res = await fetch(file.git_url, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${syncConfig.token}`,
+        },
+      });
+      if (res.ok) {
+        const blobJson = await res.json();
+        if (blobJson.content) {
+          const clean = blobJson.content.replace(/\s+/g, '');
+          const mime = imagePath.endsWith('.png') ? 'image/png' : 'image/jpeg';
+          return `data:${mime};base64,${clean}`;
+        }
+      }
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
+  if (!syncConfig || !syncConfig.enabled || !syncConfig.token) {
+    return { status: 'disabled', merged: localState };
+  }
+
+  // 1. Upload any un-synced local item images into images/<id>.png
+  const itemsPrepared = [];
+  for (const item of (localState.items || [])) {
+    const copy = { ...item };
+    if (copy.imageDataUrl && !copy.imagePath) {
+      const path = `images/${copy.id}.png`;
+      const b64 = dataUrlToBase64Body(copy.imageDataUrl);
+      if (b64) {
+        await putRemoteFile(syncConfig, path, b64, `sync: upload image ${copy.id}`);
+        copy.imagePath = path;
+        if (imageCacheOps?.set) await imageCacheOps.set(path, copy.imageDataUrl);
+      }
+    }
+    if (copy.cutoutDataUrl && copy.cutoutDataUrl !== copy.imageDataUrl && !copy.cutoutPath) {
+      const cPath = `images/${copy.id}_cutout.png`;
+      const b64 = dataUrlToBase64Body(copy.cutoutDataUrl);
+      if (b64) {
+        await putRemoteFile(syncConfig, cPath, b64, `sync: upload cutout ${copy.id}`);
+        copy.cutoutPath = cPath;
+        if (imageCacheOps?.set) await imageCacheOps.set(cPath, copy.cutoutDataUrl);
+      }
+    }
+    itemsPrepared.push(copy);
+  }
+
+  const stripBase64ForCloud = (items) => items.map(it => {
+    const clean = { ...it };
+    if (clean.imagePath && clean.imageDataUrl) delete clean.imageDataUrl;
+    if (clean.cutoutPath && clean.cutoutDataUrl) delete clean.cutoutDataUrl;
+    return clean;
+  });
+
+  // 2. Pull remote wardrobe.json -> merge -> push with 409 retry
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remoteFile = await getRemoteFile(syncConfig, 'wardrobe.json');
+    let remoteState = null;
+    let remoteSha = '';
+    if (remoteFile && remoteFile.content) {
+      remoteSha = remoteFile.sha || '';
+      try {
+        remoteState = JSON.parse(base64ToUtf8(remoteFile.content));
+      } catch {
+        remoteState = null;
+      }
+    }
+
+    const merged = mergeWardrobeStates(
+      { ...localState, items: itemsPrepared },
+      remoteState
+    );
+
+    const cloudPayload = JSON.stringify({
+      schemaVersion: 2,
+      updatedAt: merged.updatedAt,
+      items: stripBase64ForCloud(merged.items),
+      outfits: merged.outfits,
+      deletedIds: merged.deletedIds,
+    }, null, 2);
+
+    const putRes = await putRemoteFile(
+      syncConfig,
+      'wardrobe.json',
+      utf8ToBase64(cloudPayload),
+      `sync: update wardrobe (${merged.items.length} items, ${merged.outfits.length} outfits)`,
+      remoteSha
+    );
+
+    if (putRes.status === 409 && attempt === 0) {
+      continue; // Retry after re-pulling latest remote SHA
+    }
+    if (!putRes.ok) {
+      throw new Error(`同步到 GitHub 失败 (${putRes.status})`);
+    }
+    const putJson = await putRes.json();
+
+    // Hydrate local imageDataUrl from local preparation or imageCache
+    const hydratedItems = await Promise.all(merged.items.map(async (it) => {
+      const localMatch = itemsPrepared.find(x => x.id === it.id);
+      const out = { ...it };
+      if (!out.imageDataUrl && localMatch?.imageDataUrl) out.imageDataUrl = localMatch.imageDataUrl;
+      if (!out.cutoutDataUrl && localMatch?.cutoutDataUrl) out.cutoutDataUrl = localMatch.cutoutDataUrl;
+      if (!out.imageDataUrl && out.imagePath && imageCacheOps?.get) {
+        const cached = await imageCacheOps.get(out.imagePath);
+        if (cached) out.imageDataUrl = cached;
+      }
+      if (!out.cutoutDataUrl && out.cutoutPath && imageCacheOps?.get) {
+        const cachedC = await imageCacheOps.get(out.cutoutPath);
+        if (cachedC) out.cutoutDataUrl = cachedC;
+      }
+      return out;
+    }));
+
+    return {
+      status: 'synced',
+      sha: putJson?.content?.sha || remoteSha,
+      syncedAt: new Date().toISOString(),
+      merged: {
+        ...merged,
+        items: hydratedItems,
+      },
+    };
+  }
+
+  throw new Error('云端并发冲突，请稍后重试同步');
+}
