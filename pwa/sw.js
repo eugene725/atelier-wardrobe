@@ -1,4 +1,4 @@
-const CACHE_NAME = 'atelier-wardrobe-v12';
+const CACHE_NAME = 'atelier-wardrobe-v13';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -29,7 +29,9 @@ self.addEventListener('fetch', (event) => {
   if (
     url.hostname === 'api.github.com' ||
     url.hostname.endsWith('openai.com') ||
-    url.hostname.endsWith('googleapis.com')
+    url.hostname.endsWith('googleapis.com') ||
+    url.hostname.endsWith('tencentmaas.com') ||
+    url.hostname.endsWith('myqcloud.com')
   ) {
     return;
   }

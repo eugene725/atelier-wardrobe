@@ -140,7 +140,7 @@ export function mergeWardrobeStates(localState, remoteState) {
   };
 }
 
-export function buildPairingUrl(syncConfig, baseHref = PUBLIC_APP_URL, apiConfig = null) {
+export function buildPairingUrl(syncConfig, baseHref = PUBLIC_APP_URL, apiConfig = null, imageApiConfig = null) {
   const payloadObj = {
     o: (syncConfig.owner || '').trim(),
     r: (syncConfig.repo || '').trim(),
@@ -153,6 +153,15 @@ export function buildPairingUrl(syncConfig, baseHref = PUBLIC_APP_URL, apiConfig
       m: (apiConfig.model || 'gemini-3.8-flash').trim(),
       u: (apiConfig.baseUrl || '').trim(),
       k: (apiConfig.apiKey || '').trim(),
+    };
+  }
+  if (imageApiConfig && (imageApiConfig.apiKey || '').trim()) {
+    payloadObj.i = {
+      p: (imageApiConfig.provider || 'hunyuan_v35').trim(),
+      m: (imageApiConfig.model || 'hy-image-v3.5-preview').trim(),
+      u: (imageApiConfig.baseUrl || '').trim(),
+      k: (imageApiConfig.apiKey || '').trim(),
+      r: (imageApiConfig.resolution || '2k').trim(),
     };
   }
   const payload = JSON.stringify(payloadObj);
@@ -189,6 +198,15 @@ export function consumePairingHash() {
           model: parsed.a.m || 'gemini-3.8-flash',
           baseUrl: parsed.a.u || '',
           apiKey: parsed.a.k,
+        };
+      }
+      if (parsed.i && parsed.i.k) {
+        res.imageApiConfig = {
+          provider: parsed.i.p || 'hunyuan_v35',
+          model: parsed.i.m || 'hy-image-v3.5-preview',
+          baseUrl: parsed.i.u || '',
+          apiKey: parsed.i.k,
+          resolution: parsed.i.r || '2k',
         };
       }
       return res;

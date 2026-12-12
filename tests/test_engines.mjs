@@ -23,6 +23,8 @@ import {
   LOOK_SCENE_PRESETS,
   LOOK_FRAMING_PRESETS,
   buildLookGenerationPrompt,
+  normalizeHunyuanImageUrl,
+  resolveEffectiveImageConfig,
 } from '../src/ai-engine.js';
 import { encodeQrMatrix } from '../src/qrcode.js';
 import { parseNotionCsvAndTsv } from '../src/notion-importer.js';
@@ -905,5 +907,126 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Look generation style/scene/framing options & custom prompt builder');
 }
 
-console.log('\nALL 24 TESTS PASSED!');
+// 25. Tencent Hunyuan Hy-Image-3.5-preview TokenHub Integration & QR Pairing Roundtrip
+{
+  assert.equal(
+    normalizeHunyuanImageUrl('', 'hy-image-v3.5-preview'),
+    'https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v35-generation'
+  );
+  assert.equal(
+    normalizeHunyuanImageUrl('https://my-proxy.workers.dev/', 'hy-image-v3.5-preview'),
+    'https://my-proxy.workers.dev/v1/wand/hunyuan-image/v35-generation'
+  );
+  assert.equal(
+    normalizeHunyuanImageUrl('', 'hy-image-v3'),
+    'https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v3-generation'
+  );
+
+  // resolveEffectiveImageConfig prefers dedicated Hunyuan key over Gemini vision key
+  const effHunyuan = resolveEffectiveImageConfig(
+    { enabled: true, provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AQ.demo_gemini' },
+    { provider: 'hunyuan_v35', model: 'hy-image-v3.5-preview', apiKey: 'sk-demo_hunyuan_key', resolution: '2k' }
+  );
+  assert.equal(effHunyuan.provider, 'hunyuan_v35');
+  assert.equal(effHunyuan.apiKey, 'sk-demo_hunyuan_key');
+
+  const effFallback = resolveEffectiveImageConfig(
+    { enabled: true, provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AQ.demo_gemini' },
+    { provider: 'hunyuan_v35', model: 'hy-image-v3.5-preview', apiKey: '', resolution: '2k' }
+  );
+  assert.equal(effFallback.provider, 'gemini');
+
+  const origFetch = globalThis.fetch;
+  let capturedPostUrl = '';
+  let capturedAuth = '';
+  let capturedBody = null;
+  let capturedGetUrl = '';
+  const fakeCosUrl = 'https://aigc-output-image-file-123.cos.ap-guangzhou.myqcloud.com/look_test.jpg?sign=abc';
+  const fakeJpegBytes = new Uint8Array(128);
+  fakeJpegBytes[0] = 0xff;
+  fakeJpegBytes[1] = 0xd8;
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (opts?.method === 'POST') {
+      capturedPostUrl = u;
+      capturedAuth = opts.headers?.Authorization || '';
+      capturedBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            choices: [{ finish_reason: 'stop', delta: { image: { url: fakeCosUrl } } }],
+            tokenhub_usage: { total_tokens: 1500 },
+          };
+        },
+      };
+    }
+    capturedGetUrl = u;
+    return {
+      ok: true,
+      status: 200,
+      async blob() {
+        return new Blob([fakeJpegBytes], { type: 'image/jpeg' });
+      },
+    };
+  };
+
+  try {
+    const out = await generateOutfitLookImage(
+      { name: '极简都市通勤Look', style: '极简通勤', occasion: '日常通勤' },
+      [
+        { name: '藏青短袖T恤', category: '上装', color: { name: '藏青' }, fabric: '纯棉', imageDataUrl: 'data:image/jpeg;base64,AAAA' },
+        { name: '浅蓝直筒牛仔裤', category: '下装', color: { name: '浅蓝' }, fabric: '丹宁', imageDataUrl: 'data:image/jpeg;base64,BBBB' },
+      ],
+      { enabled: true, provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AQ.demo_gemini' },
+      { stylePreset: 'minimal_editorial', scenePreset: 'studio_soft', framingPreset: 'full_body' },
+      { provider: 'hunyuan_v35', model: 'hy-image-v3.5-preview', apiKey: 'sk-demo_hunyuan_key', baseUrl: '', resolution: '2k' }
+    );
+    assert.equal(out.ok, true);
+    assert.equal(out.provider, 'hunyuan_v35');
+    assert.equal(out.model, 'hy-image-v3.5-preview');
+    assert.equal(out.tokensUsed, 1500);
+    assert.ok(out.dataUrl.startsWith('data:image/jpeg;base64,'));
+    assert.equal(capturedPostUrl, 'https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v35-generation');
+    assert.equal(capturedAuth, 'Bearer sk-demo_hunyuan_key');
+    assert.equal(capturedBody.model, 'hy-image-v3.5-preview');
+    assert.equal(capturedBody.size, '1536x2048');
+    const contentParts = capturedBody.messages[0].content;
+    assert.equal(contentParts[0].type, 'text');
+    assert.equal(contentParts.filter(p => p.type === 'image_url').length, 2, 'Should pass garment reference photos as image_url parts');
+    assert.equal(capturedGetUrl, fakeCosUrl, 'Should download temporary COS image URL to Data URL');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // QR pairing roundtrip with both Gemini vision config & Hunyuan image config
+  const pairingUrl = buildPairingUrl(
+    { owner: 'eugene725', repo: 'atelier-wardrobe-data', branch: 'main', token: 'demo_gh_token' },
+    'https://eugene725.github.io/atelier-wardrobe/',
+    { enabled: true, provider: 'gemini', model: 'gemini-3.8-flash', baseUrl: '', apiKey: 'AQ.demo_gemini' },
+    { provider: 'hunyuan_v35', model: 'hy-image-v3.5-preview', baseUrl: 'https://demo.workers.dev', apiKey: 'sk-demo_hunyuan_key', resolution: '2k' }
+  );
+  const hash = pairingUrl.slice(pairingUrl.indexOf('#'));
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    location: { hash, pathname: '/atelier-wardrobe/', search: '' },
+    history: { replaceState() {} },
+  };
+  try {
+    const parsed = consumePairingHash();
+    assert.equal(parsed.apiConfig.apiKey, 'AQ.demo_gemini');
+    assert.equal(parsed.imageApiConfig.provider, 'hunyuan_v35');
+    assert.equal(parsed.imageApiConfig.model, 'hy-image-v3.5-preview');
+    assert.equal(parsed.imageApiConfig.apiKey, 'sk-demo_hunyuan_key');
+    assert.equal(parsed.imageApiConfig.baseUrl, 'https://demo.workers.dev');
+    assert.equal(parsed.imageApiConfig.resolution, '2k');
+  } finally {
+    globalThis.window = origWindow;
+  }
+  console.log('PASS: Tencent Hunyuan Hy-Image-3.5-preview TokenHub integration & QR pairing roundtrip');
+}
+
+console.log('\nALL 25 TESTS PASSED!');
 

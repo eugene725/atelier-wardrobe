@@ -1270,23 +1270,381 @@ export function buildCopyableLookPrompt(outfit, items, lookOptions = {}) {
   ].filter(Boolean).join('\n');
 }
 
-export async function generateOutfitLookImage(outfit, items, apiConfig, lookOptions = {}) {
-  if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) {
-    throw new Error('请先在设置中配置并启用 Google Gemini API Key，即可一键 AI 生成搭配 Look 效果图');
+export const DEFAULT_IMAGE_API_CONFIG = {
+  provider: 'hunyuan_v35', // 'hunyuan_v35' | 'gemini' | 'openai_image'
+  apiKey: '',
+  model: 'hy-image-v3.5-preview',
+  baseUrl: '',
+  resolution: '2k', // '1.5k' | '2k' | '4k'
+};
+
+export const IMAGE_RESOLUTION_PRESETS = [
+  { id: '1.5k', label: '1.5K 极速（1200×1600 · 约 ¥0.15/张）', size: '1200x1600' },
+  { id: '2k', label: '2K 高清（1536×2048 · 推荐 · 约 ¥0.15/张）', size: '1536x2048' },
+  { id: '4k', label: '4K 超清（3072×4096 · 约 ¥0.20/张）', size: '3072x4096' },
+];
+
+export const HUNYUAN_V35_ENDPOINT = 'https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v35-generation';
+export const HUNYUAN_V3_ENDPOINT = 'https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v3-generation';
+
+export function normalizeHunyuanImageUrl(baseUrl = '', model = 'hy-image-v3.5-preview') {
+  const isV3 = /^hy-image-v3$/i.test(String(model || '').trim());
+  const suffix = isV3 ? '/v1/wand/hunyuan-image/v3-generation' : '/v1/wand/hunyuan-image/v35-generation';
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return isV3 ? HUNYUAN_V3_ENDPOINT : HUNYUAN_V35_ENDPOINT;
+  if (/\/v35?-generation$/i.test(clean)) return clean;
+  if (/\/v1$/i.test(clean)) return `${clean}${suffix.slice(3)}`;
+  return `${clean}${suffix}`;
+}
+
+export function buildHunyuanLookPrompt(outfit, items, lookOptions = {}) {
+  const opts = { ...DEFAULT_LOOK_OPTIONS, ...(lookOptions || {}) };
+  const styleObj = LOOK_STYLE_PRESETS.find(p => p.id === opts.stylePreset) || LOOK_STYLE_PRESETS[0];
+  const sceneObj = LOOK_SCENE_PRESETS.find(p => p.id === opts.scenePreset) || LOOK_SCENE_PRESETS[0];
+  const framingObj = LOOK_FRAMING_PRESETS.find(p => p.id === opts.framingPreset) || LOOK_FRAMING_PRESETS[0];
+  const extra = String(opts.customPrompt || '').trim();
+
+  const list = (items || []).filter(Boolean);
+  const itemsDesc = list.map((it, i) => {
+    const color = it.color?.name ? `${it.color.name}` : '';
+    const fabric = it.fabric ? `、${it.fabric}` : '';
+    const sil = it.silhouette === 'oversized' ? '宽松版型' : (it.silhouette === 'slim' ? '修身版型' : '合身直筒');
+    return `图${i + 1} [${it.category}] ${it.name}（${color}${fabric}，${sil}）`;
+  }).join('；');
+
+  return [
+    `请将附带的多张真实单品参考图精准穿戴在一位身材匀称的现代亚洲男性模特身上，生成一张商业级男装穿搭 Lookbook 高清竖版（3:4）实拍图。`,
+    `必须严格还原每一件参考图中的颜色、面料纹理、领口/版型与鞋型细节：${itemsDesc}。`,
+    `风格定位：${styleObj.label}（${styleObj.prompt}），搭配场景语境：${outfit?.style || '极简通勤'} / ${outfit?.occasion || '日常通勤'}。`,
+    `构图景别：${framingObj.label}（${framingObj.prompt}）。`,
+    `背景与光线：${sceneObj.label}（${sceneObj.prompt}）。`,
+    extra ? `额外细节要求：${extra}。` : '',
+    `画质要求：自然真实的织物褶皱与光影，高质感摄影，画面干净，无文字、无水印、无额外Logo。`,
+  ].filter(Boolean).join('\n');
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader !== 'undefined') {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('图片转码失败'));
+      reader.readAsDataURL(blob);
+      return;
+    }
+    blob.arrayBuffer().then((buf) => {
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const mime = blob.type || 'image/jpeg';
+      resolve(`data:${mime};base64,${btoa(bin)}`);
+    }).catch(reject);
+  });
+}
+
+function reencodeDataUrlToHdJpeg(dataUrl, maxDim = 3840, quality = 0.94) {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return Promise.resolve(dataUrl);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w * scale));
+      c.height = Math.max(1, Math.round(h * scale));
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+async function downloadGeneratedImageToDataUrl(imageUrl, proxyBaseUrl = '') {
+  if (!imageUrl) return '';
+  if (imageUrl.startsWith('data:image/')) {
+    return await reencodeDataUrlToHdJpeg(imageUrl);
   }
+  const cleanProxy = String(proxyBaseUrl || '').trim().replace(/\/+$/, '');
+  const tryUrls = [];
+  if (cleanProxy) {
+    try {
+      const origin = new URL(cleanProxy).origin;
+      tryUrls.push(`${origin}/proxy-image?url=${encodeURIComponent(imageUrl)}`);
+    } catch {
+      // ignore invalid proxy URL
+    }
+  }
+  tryUrls.push(imageUrl);
+
+  let lastErr = null;
+  for (const targetUrl of tryUrls) {
+    try {
+      const res = await fetch(targetUrl, { method: 'GET', cache: 'no-store' });
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      if (!blob || blob.size < 64) continue;
+      const rawDataUrl = await blobToDataUrl(blob);
+      if (rawDataUrl.startsWith('data:image/')) {
+        return await reencodeDataUrlToHdJpeg(rawDataUrl);
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  // Browser canvas crossOrigin fallback
+  if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          try {
+            const c = document.createElement('canvas');
+            c.width = img.naturalWidth || img.width;
+            c.height = img.naturalHeight || img.height;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, c.width, c.height);
+            ctx.drawImage(img, 0, 0);
+            resolve(c.toDataURL('image/jpeg', 0.94));
+          } catch (e) {
+            reject(e);
+          }
+        };
+        img.onerror = () => reject(new Error('图片加载失败'));
+        img.src = imageUrl;
+      });
+      if (dataUrl) return dataUrl;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  const e = new Error(
+    `图片已生成，但临时地址下载被浏览器跨域（CORS）拦截（链接 12 小时后过期）。请在设置页填入 Cloudflare Worker 转发地址即可永久保存超清图。`
+  );
+  e.cause = lastErr;
+  e.temporaryImageUrl = imageUrl;
+  throw e;
+}
+
+function isLikelyCorsNetworkError(err) {
+  const msg = String(err?.message || '');
+  return err?.name === 'TypeError' && /failed to fetch|networkerror|load failed|cors/i.test(msg);
+}
+
+async function generateWithHunyuanTokenHub(outfit, items, imgCfg, lookOptions = {}) {
+  const apiKey = String(imgCfg?.apiKey || '').trim();
+  if (!apiKey) {
+    throw new Error('请先在设置页「AI 生图接口」中填入腾讯云 TokenHub API Key');
+  }
+  const model = String(imgCfg?.model || 'hy-image-v3.5-preview').trim() || 'hy-image-v3.5-preview';
+  const isV3 = /^hy-image-v3$/i.test(model);
+  const url = normalizeHunyuanImageUrl(imgCfg?.baseUrl, model);
+  const resPreset = IMAGE_RESOLUTION_PRESETS.find(p => p.id === (imgCfg?.resolution || '2k')) || IMAGE_RESOLUTION_PRESETS[1];
+  const prompt = buildHunyuanLookPrompt(outfit, items, lookOptions);
+
+  // Attach up to 6 real garment reference images (up to 3 for v3)
+  const refUrls = [];
+  const maxRefs = isV3 ? 3 : 6;
+  for (const it of (items || []).slice(0, maxRefs)) {
+    const rawUrl = it?.imageDataUrl || '';
+    if (!rawUrl.startsWith('data:image/')) continue;
+    const compact = await downscaleDataUrlForPrompt(rawUrl, 1024);
+    if (compact.startsWith('data:image/')) refUrls.push(compact);
+  }
+
+  let body;
+  if (isV3) {
+    body = {
+      model,
+      prompt,
+      size: '768x1024',
+      revise: true,
+      ...(refUrls.length ? { images: refUrls } : {}),
+    };
+  } else {
+    const content = [{ type: 'text', text: prompt }];
+    for (const ref of refUrls) {
+      content.push({ type: 'image_url', image_url: { url: ref } });
+    }
+    body = {
+      model,
+      size: resPreset.size,
+      resize_max_pixels: 1048576,
+      messages: [{ role: 'user', content }],
+    };
+  }
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    if (isLikelyCorsNetworkError(err)) {
+      throw new Error(
+        '浏览器跨域拦截（CORS）：无法直连腾讯云 TokenHub 接口。请在设置页「生图反代地址」填入轻量 Cloudflare Worker 转发地址（设置页下方提供 15 行现成代码）。'
+      );
+    }
+    throw new Error(`连接腾讯云 TokenHub 失败：${err?.message || '网络异常'}`);
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    let errMsg = '';
+    try {
+      const parsed = JSON.parse(errText);
+      errMsg = parsed?.error?.message || parsed?.message || '';
+    } catch {
+      // ignore
+    }
+    if (res.status === 401) throw new Error(`腾讯云 TokenHub API Key 无效或未授权${errMsg ? `（${errMsg}）` : ''} (401)`);
+    if (res.status === 422) throw new Error(`生图内容未通过安全审核，请微调描述后重试${errMsg ? `（${errMsg}）` : ''} (422)`);
+    if (res.status === 429) {
+      const e = new Error(`腾讯云 TokenHub 并发超限，请稍后重试${errMsg ? `（${errMsg}）` : ''} (429)`);
+      e.isRateLimit = true;
+      throw e;
+    }
+    throw new Error(`混元生图失败 (${res.status})${errMsg ? `：${errMsg.slice(0, 160)}` : ''}`);
+  }
+
+  const json = await res.json();
+  if (json?.error?.message) {
+    throw new Error(`混元生图返回错误：${json.error.message}`);
+  }
+  const choice = json?.choices?.[0];
+  if (choice?.finish_reason === 'error') {
+    throw new Error('混元生图触发内容审核或内部错误，请调整提示词后重试');
+  }
+
+  const rawImageUrl =
+    choice?.delta?.image?.url ||
+    json?.data?.[0]?.url ||
+    (json?.data?.[0]?.b64_json ? `data:image/png;base64,${json.data[0].b64_json}` : '') ||
+    '';
+
+  if (!rawImageUrl) {
+    throw new Error('混元生图响应中未包含图片链接，请检查模型参数');
+  }
+
+  const dataUrl = await downloadGeneratedImageToDataUrl(rawImageUrl, imgCfg?.baseUrl);
+  return {
+    ok: true,
+    dataUrl,
+    model,
+    provider: 'hunyuan_v35',
+    tokensUsed: json?.tokenhub_usage?.total_tokens || json?.usage?.total_tokens || 0,
+  };
+}
+
+async function generateWithOpenAiCompatibleImage(outfit, items, imgCfg, lookOptions = {}) {
+  const apiKey = String(imgCfg?.apiKey || '').trim();
+  const baseUrl = String(imgCfg?.baseUrl || '').trim().replace(/\/+$/, '');
+  const model = String(imgCfg?.model || '').trim();
+  if (!apiKey || !baseUrl || !model) {
+    throw new Error('请先在设置页「AI 生图接口」填写完整的接口地址、模型名称与 API Key');
+  }
+  const url = /\/images\/generations$/i.test(baseUrl) ? baseUrl : `${baseUrl}/images/generations`;
+  const prompt = buildHunyuanLookPrompt(outfit, items, lookOptions);
+  const refUrls = [];
+  for (const it of (items || []).slice(0, 4)) {
+    const rawUrl = it?.imageDataUrl || '';
+    if (!rawUrl.startsWith('data:image/')) continue;
+    refUrls.push(await downscaleDataUrlForPrompt(rawUrl, 1024));
+  }
+  const body = {
+    model,
+    prompt,
+    size: '1024x1360',
+    response_format: 'b64_json',
+    ...(/seedream/i.test(model) && refUrls.length ? { image: refUrls, watermark: false } : {}),
+  };
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    if (isLikelyCorsNetworkError(err)) {
+      throw new Error('浏览器跨域拦截（CORS）：该生图接口不允许网页直连，请配置轻量反向代理地址。');
+    }
+    throw new Error(`生图请求失败：${err?.message || '网络异常'}`);
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(parseAiHttpError(res.status, errText, 'openai'));
+  }
+  const json = await res.json();
+  const b64 = json?.data?.[0]?.b64_json;
+  const imgUrl = json?.data?.[0]?.url;
+  if (b64) {
+    const dataUrl = await reencodeDataUrlToHdJpeg(`data:image/png;base64,${b64}`);
+    return { ok: true, dataUrl, model, provider: 'openai_image' };
+  }
+  if (imgUrl) {
+    const dataUrl = await downloadGeneratedImageToDataUrl(imgUrl, imgCfg?.baseUrl);
+    return { ok: true, dataUrl, model, provider: 'openai_image' };
+  }
+  throw new Error('生图接口未返回有效图片数据');
+}
+
+export function resolveEffectiveImageConfig(apiConfig, imageApiConfig) {
+  const img = imageApiConfig || {};
+  const provider = img.provider || 'gemini';
+  if ((provider === 'hunyuan_v35' || provider === 'openai_image') && String(img.apiKey || '').trim()) {
+    return { ...DEFAULT_IMAGE_API_CONFIG, ...img, provider };
+  }
+  if (provider === 'gemini' && String(img.apiKey || '').trim()) {
+    return { ...img, provider: 'gemini', enabled: true };
+  }
+  if (apiConfig && apiConfig.enabled && String(apiConfig.apiKey || '').trim()) {
+    return { ...apiConfig, provider: apiConfig.provider || 'gemini' };
+  }
+  return null;
+}
+
+export async function generateOutfitLookImage(outfit, items, apiConfig, lookOptions = {}, imageApiConfig = null) {
   const list = (items || []).filter(Boolean);
   if (list.length === 0) {
     throw new Error('该搭配暂无关联单品，请先添加至少 1 件单品');
   }
 
-  const prompt = buildLookGenerationPrompt(outfit, list, lookOptions);
-
-  const provider = apiConfig.provider || 'gemini';
-  const apiKey = apiConfig.apiKey.trim();
-
-  if (provider !== 'gemini') {
-    throw new Error('应用内 AI 生成 Look 目前支持 Google Gemini 图像模型，请在设置中切换为 Google Gemini');
+  const effective = resolveEffectiveImageConfig(apiConfig, imageApiConfig);
+  if (!effective) {
+    throw new Error('请先在设置中配置「AI 生图接口（推荐腾讯混元 Hy-Image-3.5-preview）」或启用 Google Gemini 付费 Key');
   }
+
+  if (effective.provider === 'hunyuan_v35') {
+    return await generateWithHunyuanTokenHub(outfit, list, effective, lookOptions);
+  }
+  if (effective.provider === 'openai_image') {
+    return await generateWithOpenAiCompatibleImage(outfit, list, effective, lookOptions);
+  }
+
+  // Default: Google Gemini native image generation
+  if (!effective.apiKey) {
+    throw new Error('请先在设置中配置并启用 Google Gemini API Key，即可一键 AI 生成搭配 Look 效果图');
+  }
+  const prompt = buildLookGenerationPrompt(outfit, list, lookOptions);
+  const apiKey = effective.apiKey.trim();
 
   // Attach up to 4 real garment photos as visual references
   const parts = [{ text: prompt }];
@@ -1306,9 +1664,9 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
     }
   }
 
-  const discovered = await listGeminiImageModels(apiConfig);
+  const discovered = await listGeminiImageModels(effective);
   const candidateModels = Array.from(new Set([
-    ...(apiConfig.imageModel ? [apiConfig.imageModel.trim().replace(/^models\//i, '')] : []),
+    ...(effective.imageModel ? [effective.imageModel.trim().replace(/^models\//i, '')] : []),
     ...discovered,
     ...GEMINI_IMAGE_MODEL_FALLBACKS,
   ])).filter(Boolean);
@@ -1321,7 +1679,7 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
   for (const model of candidateModels) {
     triedCount++;
     try {
-      const url = buildStylistGeminiUrl(model, apiConfig.baseUrl);
+      const url = buildStylistGeminiUrl(model, effective.baseUrl);
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -1344,18 +1702,16 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
             sawRateLimit = true;
           }
           lastErr = parseAiHttpError(res.status, errText, 'gemini');
-          // Continue trying remaining image models (some models have free-tier limit:0 while others may work)
           continue;
         }
         lastErr = parseAiHttpError(res.status, errText, 'gemini');
-        // Try next candidate model if this model is not found or doesn't support image output
         if (res.status === 404 || res.status === 400 || res.status === 403) continue;
         throw new Error(lastErr);
       }
       const json = await res.json();
       const dataUrl = extractGeminiGeneratedImage(json);
       if (dataUrl) {
-        return { ok: true, dataUrl, model };
+        return { ok: true, dataUrl, model, provider: 'gemini' };
       }
       lastErr = `模型 ${model} 未返回图片数据`;
     } catch (err) {
@@ -1365,7 +1721,7 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
 
   if (sawZeroQuota && !sawRateLimit) {
     const e = new Error(
-      `已尝试 ${triedCount} 个图像模型，当前免费版 Gemini Key 的 API 生图配额均为 0（Google 免费层仅开放识图与对话，API 生图需在 Google AI Studio 绑定账单升级 Tier 1）。你也可点「复制提示词」去免费生图后上传。`
+      `已尝试 ${triedCount} 个 Gemini 图像模型，免费版配额均为 0。建议在设置页「AI 生图接口」切换为「腾讯混元 Hy-Image-3.5-preview」，或点「复制提示词」去外部免费生图。`
     );
     e.isZeroQuota = true;
     throw e;
@@ -1376,6 +1732,6 @@ export async function generateOutfitLookImage(outfit, items, apiConfig, lookOpti
     throw e;
   }
 
-  throw new Error(lastErr || '当前 Gemini API Key 暂未开通图像生成模型，你仍可直接手动上传实拍 Look 图');
+  throw new Error(lastErr || '当前 API Key 暂未开通图像生成模型，你仍可直接手动上传实拍 Look 图');
 }
 

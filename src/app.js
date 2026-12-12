@@ -1,7 +1,7 @@
 import { renderGarmentDataUrl, SAMPLE_DROP_PRESETS, renderSampleDropImage } from './garment-art.js';
 import { CATEGORIES, SEASONS, COLOR_FAMILIES, STYLES, OCCASIONS, STARTER_ITEMS, STARTER_OUTFITS } from './starter-data.js';
 import { analyzeImagePixels, buildCutoutDataUrl, recognizeImageFile, recognizeImageItems, prepareHdPhotoDataUrl, matchNamedColor } from './vision-engine.js';
-import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, generateOutfitLookImage, buildCopyableLookPrompt, DEFAULT_AI_CONFIG, GEMINI_MODEL_PRESETS, LEGACY_GEMINI_MODELS, LOOK_STYLE_PRESETS, LOOK_SCENE_PRESETS, LOOK_FRAMING_PRESETS, DEFAULT_LOOK_OPTIONS, listGeminiModels, testAiConnection } from './ai-engine.js';
+import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, generateOutfitLookImage, buildCopyableLookPrompt, resolveEffectiveImageConfig, DEFAULT_AI_CONFIG, DEFAULT_IMAGE_API_CONFIG, IMAGE_RESOLUTION_PRESETS, GEMINI_MODEL_PRESETS, LEGACY_GEMINI_MODELS, LOOK_STYLE_PRESETS, LOOK_SCENE_PRESETS, LOOK_FRAMING_PRESETS, DEFAULT_LOOK_OPTIONS, listGeminiModels, testAiConnection } from './ai-engine.js';
 import { loadWardrobeState, saveWardrobeState, triggerBackupDownload, parseBackupFile, getCachedImage, setCachedImage } from './storage.js';
 import { renderQrToCanvas } from './qrcode.js';
 import { DEFAULT_SYNC_CONFIG, PUBLIC_APP_URL, buildPairingUrl, consumePairingHash, testGitHubConnection, fetchPrivateImageAsDataUrl, syncWithGitHub } from './github-sync.js';
@@ -99,6 +99,7 @@ const ICONS = {
   camera: `<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>`,
   qr: `<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/></svg>`,
   sync: `<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`,
+  image: `<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`,
 };
 
 function detectViewportBucket() {
@@ -211,6 +212,7 @@ const appState = {
   viewportBucket: detectViewportBucket(),
   gridZoom: loadSavedGridZoom(),
   apiConfig: { ...DEFAULT_AI_CONFIG },
+  imageApiConfig: { ...DEFAULT_IMAGE_API_CONFIG },
   syncConfig: { ...DEFAULT_SYNC_CONFIG },
   syncState: { status: 'idle', message: '仅本地', detail: '' },
   activeTab: 'items', // items | outfits | studio | ai
@@ -336,6 +338,8 @@ const appState = {
     testBusy: false,
     aiTestStatus: '',
     aiTestBusy: false,
+    imgTestStatus: '',
+    imgTestBusy: false,
     discoveredModels: [],
     includeAiInQr: true,
     pairingUrl: '',
@@ -404,6 +408,23 @@ function getAiDraftConfigFromDom() {
     model: String(form.elements.model?.value || defaultModel).trim() || defaultModel,
     baseUrl,
     apiKey: String(form.elements.apiKey?.value || '').trim(),
+  };
+}
+
+function getImageApiDraftConfigFromDom() {
+  const form = typeof document !== 'undefined' ? document.getElementById('image-api-settings-form') : null;
+  if (!form) return appState.imageApiConfig;
+  const provider = String(form.elements.provider?.value || appState.imageApiConfig.provider || 'hunyuan_v35').trim();
+  const defaultModel = provider === 'hunyuan_v35'
+    ? 'hy-image-v3.5-preview'
+    : (provider === 'openai_image' ? 'doubao-seedream-4-5' : 'gemini-2.5-flash-image');
+  return {
+    ...appState.imageApiConfig,
+    provider,
+    model: String(form.elements.model?.value || defaultModel).trim() || defaultModel,
+    apiKey: String(form.elements.apiKey?.value || '').trim(),
+    baseUrl: String(form.elements.baseUrl?.value || '').trim(),
+    resolution: String(form.elements.resolution?.value || appState.imageApiConfig.resolution || '2k').trim(),
   };
 }
 
@@ -647,6 +668,50 @@ async function handleFetchGeminiModelsFromModal() {
   }
 }
 
+async function handleTestImageApiFromModal() {
+  const draft = getImageApiDraftConfigFromDom();
+  appState.imageApiConfig = { ...appState.imageApiConfig, ...draft };
+  if (draft.provider !== 'gemini' && !draft.apiKey) {
+    appState.settingsModal.imgTestStatus = 'err:请先粘贴生图 API Key（例如腾讯云 TokenHub 的 sk-...）';
+    render();
+    return;
+  }
+  const effective = resolveEffectiveImageConfig(appState.apiConfig, draft);
+  if (!effective) {
+    appState.settingsModal.imgTestStatus = 'err:请先填写生图 API Key，或在上方启用 Gemini Key';
+    render();
+    return;
+  }
+  appState.settingsModal.imgTestBusy = true;
+  const provLabel = draft.provider === 'hunyuan_v35'
+    ? `腾讯混元 ${draft.model}`
+    : (draft.provider === 'openai_image' ? draft.model : 'Google Gemini');
+  appState.settingsModal.imgTestStatus = `info:正在调用 ${provLabel} 生成 1 张测试 Look（首次调用混元会自动为您创建在线推理服务，约需 8–20 秒）…`;
+  render();
+  try {
+    const sampleItems = appState.items.slice(0, 2).length
+      ? appState.items.slice(0, 2)
+      : [{ name: '藏青纯棉短袖T恤', category: '上装', color: { name: '藏青' }, fabric: '纯棉', silhouette: 'regular' }];
+    const res = await generateOutfitLookImage(
+      { name: '连通性测试 Look', style: '极简通勤', occasion: '日常通勤' },
+      sampleItems,
+      appState.apiConfig,
+      DEFAULT_LOOK_OPTIONS,
+      { ...draft, resolution: '1.5k' }
+    );
+    appState.imageApiConfig = { ...appState.imageApiConfig, ...draft };
+    persistState(false);
+    const tokenHint = res.tokensUsed ? ` · 消耗 ${res.tokensUsed} tokens` : '';
+    appState.settingsModal.imgTestStatus = `ok:生图测试成功！（${res.model}${tokenHint}）配置已保存，现在可以直接在搭配库、搭配台与 AI 造型中一键生成 Look！`;
+    appState.lightbox = { src: res.dataUrl, title: `生图测试成功 · ${res.model}`, zoom: 1 };
+  } catch (err) {
+    appState.settingsModal.imgTestStatus = `err:${err?.message || '生图测试失败，请检查 Key、模型名或跨域代理'}`;
+  } finally {
+    appState.settingsModal.imgTestBusy = false;
+    render();
+  }
+}
+
 async function handleCopyPairingUrlFromModal() {
   const cfg = getSyncDraftConfigFromDom();
   if (!cfg.token) {
@@ -654,12 +719,13 @@ async function handleCopyPairingUrlFromModal() {
     return;
   }
   const aiCfg = appState.settingsModal.includeAiInQr ? getAiDraftConfigFromDom() : null;
-  const url = buildPairingUrl(cfg, getPairingBaseUrl(), aiCfg);
+  const imgCfg = appState.settingsModal.includeAiInQr ? getImageApiDraftConfigFromDom() : null;
+  const url = buildPairingUrl(cfg, getPairingBaseUrl(), aiCfg, imgCfg);
   appState.settingsModal.pairingUrl = url;
   try {
     await navigator.clipboard.writeText(url);
-    showToast(aiCfg?.enabled && aiCfg?.apiKey
-      ? '已复制手机配对链接（含云端同步 + Gemini 配置）！'
+    showToast((aiCfg?.enabled && aiCfg?.apiKey) || imgCfg?.apiKey
+      ? '已复制手机配对链接（含云端同步 + AI 识图/生图配置）！'
       : '已复制手机配对链接！发送到微信/备忘录或直接手机打开即可免填同步');
   } catch {
     showToast('已生成配对链接，请直接用手机扫描上方二维码', 'info');
@@ -675,6 +741,7 @@ function persistState(triggerCloud = true) {
     updatedAt: appState.updatedAt,
     starterPurgedV1: appState.starterPurgedV1,
     apiConfig: appState.apiConfig,
+    imageApiConfig: appState.imageApiConfig,
     syncConfig: appState.syncConfig,
   });
   if (triggerCloud) scheduleCloudSync();
@@ -818,17 +885,19 @@ async function handleGenerateOutfitLook(outfitId, customLookOpts = null) {
     showToast('该搭配暂无关联单品，请先添加单品', 'warning');
     return;
   }
-  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
-    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+  const effectiveImg = resolveEffectiveImageConfig(appState.apiConfig, appState.imageApiConfig);
+  if (!effectiveImg) {
+    showToast('请先在设置中配置「AI 生图接口（推荐腾讯混元 Hy-Image-3.5-preview）」', 'warning');
     return;
   }
   appState.generatingLookIds[outfitId] = true;
   render();
   const lookOpts = customLookOpts || appState.studio.lookOpts || DEFAULT_LOOK_OPTIONS;
   const styleLabel = LOOK_STYLE_PRESETS.find(p => p.id === lookOpts.stylePreset)?.label || '极简都市男装';
-  showToast(`正在调用 AI 生成「${styleLabel}」Lookbook 效果图…`);
+  const engineName = effectiveImg.provider === 'hunyuan_v35' ? '腾讯混元' : (effectiveImg.provider === 'openai_image' ? effectiveImg.model : 'Gemini');
+  showToast(`正在调用 ${engineName} 生成「${styleLabel}」Lookbook 效果图…`);
   try {
-    const res = await generateOutfitLookImage(outfit, items, appState.apiConfig, lookOpts);
+    const res = await generateOutfitLookImage(outfit, items, appState.apiConfig, lookOpts, appState.imageApiConfig);
     outfit.imageDataUrl = res.dataUrl;
     outfit.imageDirty = true;
     outfit.aiGeneratedLook = true;
@@ -851,21 +920,24 @@ async function handleGenerateStudioLook() {
     showToast('请先在画布中挑选至少 2 件单品再生成 Look 效果图', 'warning');
     return;
   }
-  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
-    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+  const effectiveImg = resolveEffectiveImageConfig(appState.apiConfig, appState.imageApiConfig);
+  if (!effectiveImg) {
+    showToast('请先在设置中配置「AI 生图接口（推荐腾讯混元 Hy-Image-3.5-preview）」', 'warning');
     return;
   }
   const lookOpts = { ...DEFAULT_LOOK_OPTIONS, ...(appState.studio.lookOpts || {}) };
   const styleLabel = LOOK_STYLE_PRESETS.find(p => p.id === lookOpts.stylePreset)?.label || '极简都市男装';
+  const engineName = effectiveImg.provider === 'hunyuan_v35' ? '腾讯混元' : (effectiveImg.provider === 'openai_image' ? effectiveImg.model : 'Gemini');
   appState.studio.lookBusy = true;
   render();
-  showToast(`正在按「${styleLabel}」风格生成搭配台 Look 效果图…`);
+  showToast(`正在调用 ${engineName} 按「${styleLabel}」风格生成搭配台 Look…`);
   try {
     const res = await generateOutfitLookImage(
       { name: appState.studio.name, style: appState.studio.style, occasion: appState.studio.occasion },
       items,
       appState.apiConfig,
-      lookOpts
+      lookOpts,
+      appState.imageApiConfig
     );
     appState.studio.imageDataUrl = res.dataUrl;
     appState.studio.aiGeneratedLook = true;
@@ -881,19 +953,20 @@ async function handleGenerateStudioLook() {
 async function handleGenerateAiRecLook(idx) {
   const rec = appState.ai.recResults[idx];
   if (!rec || appState.ai.generatingRecIdx[idx]) return;
-  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
-    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+  const effectiveImg = resolveEffectiveImageConfig(appState.apiConfig, appState.imageApiConfig);
+  if (!effectiveImg) {
+    showToast('请先在设置中配置「AI 生图接口（推荐腾讯混元 Hy-Image-3.5-preview）」', 'warning');
     return;
   }
   appState.ai.generatingRecIdx[idx] = true;
   rec.lookError = '';
   render();
   try {
-    const res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, appState.ai.lookOpts);
+    const res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, appState.ai.lookOpts, appState.imageApiConfig);
     rec.imageDataUrl = res.dataUrl;
     rec.aiGeneratedLook = true;
     rec.lookModel = res.model;
-    showToast(`已生成方案 ${idx + 1}「${rec.name}」的 Look 效果图`);
+    showToast(`已生成方案 ${idx + 1}「${rec.name}」的 Look 效果图（${res.model}）`);
   } catch (err) {
     rec.lookError = err?.message || '生成失败';
     showToast(`方案 ${idx + 1} Look 生成失败：${rec.lookError}`, 'error');
@@ -915,8 +988,9 @@ async function copyLookPromptToClipboard(outfit, items, lookOpts) {
 
 async function handleGenerateThreeAiLooks() {
   if (appState.ai.batchLookBusy) return;
-  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
-    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+  const effectiveImg = resolveEffectiveImageConfig(appState.apiConfig, appState.imageApiConfig);
+  if (!effectiveImg) {
+    showToast('请先在设置中配置「AI 生图接口（推荐腾讯混元 Hy-Image-3.5-preview）」', 'warning');
     return;
   }
   // Ensure up to 3 recommended outfits exist for current conditions
@@ -929,12 +1003,13 @@ async function handleGenerateThreeAiLooks() {
     return;
   }
 
+  const engineName = effectiveImg.provider === 'hunyuan_v35' ? '腾讯混元' : (effectiveImg.provider === 'openai_image' ? effectiveImg.model : 'Gemini');
   appState.ai.batchLookBusy = true;
   appState.ai.batchLookDone = 0;
   appState.ai.batchLookTotal = targets.length;
   targets.forEach((rec) => { rec.lookError = ''; });
   render();
-  showToast(`开始依次 AI 生成 ${targets.length} 套 Look 效果图（智能限流防 429）…`);
+  showToast(`开始调用 ${engineName} 依次生成 ${targets.length} 套 Look 效果图…`);
 
   let okCount = 0;
   let lastErr = '';
@@ -949,11 +1024,11 @@ async function handleGenerateThreeAiLooks() {
       try {
         let res;
         try {
-          res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts);
+          res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts, appState.imageApiConfig);
         } catch (firstErr) {
           if (firstErr?.isRateLimit && !firstErr?.isZeroQuota) {
             await new Promise(r => setTimeout(r, 3500));
-            res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts);
+            res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts, appState.imageApiConfig);
           } else {
             throw firstErr;
           }
@@ -988,7 +1063,7 @@ async function handleGenerateThreeAiLooks() {
     } else if (stoppedForZeroQuota) {
       showToast(lastErr, 'error');
     } else {
-      showToast(lastErr || '3 套 Look 生成失败，请检查 Gemini API Key 或网络', 'error');
+      showToast(lastErr || '3 套 Look 生成失败，请检查生图 API Key 或网络', 'error');
     }
   } finally {
     appState.ai.batchLookBusy = false;
@@ -2048,9 +2123,16 @@ function renderStudioView() {
                   <span>${st.lookBusy ? 'AI 生成中…' : (st.imageDataUrl ? '重新生成 Look' : 'AI 生成 Look')}</span>
                 </button>
               </div>
-              <button type="button" class="w-full text-center text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)] underline-offset-2 hover:underline pt-0.5" data-action="copy-studio-look-prompt">
-                免费 Key 无 API 生图额度？点此一键复制 Look 提示词去外部免费生图
-              </button>
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-[var(--muted-foreground)]">
+                <button type="button" class="text-[var(--link)] hover:underline font-medium" data-action="open-image-api-settings">
+                  ${appState.imageApiConfig?.apiKey && appState.imageApiConfig?.provider === 'hunyuan_v35'
+                    ? `生图引擎：混元 ${(appState.imageApiConfig.resolution || '2k').toUpperCase()}（切换）`
+                    : '配置混元 3.5 生图接口 →'}
+                </button>
+                <button type="button" class="hover:text-[var(--foreground)] underline-offset-2 hover:underline" data-action="copy-studio-look-prompt">
+                  复制 Look 提示词
+                </button>
+              </div>
             </div>
 
             <button type="button" class="btn-primary w-full py-2.5 touch-target" data-action="studio-save">${st.editingOutfitId ? '保存修改到搭配库' : '保存至搭配库并建立关联'}</button>
@@ -2542,11 +2624,22 @@ function renderAiStatusBanner(compact = false) {
     ? `${cfg.provider === 'gemini' ? 'Gemini' : 'AI'} 已启用 · ${cfg.model || 'gemini-3.8-flash'}`
     : '当前为本地引擎 · 点击配置 Gemini Key 解锁高精度识图与对话';
   if (compact) {
+    const imgCfg = appState.imageApiConfig || {};
+    const imgReady = Boolean((imgCfg.provider === 'hunyuan_v35' || imgCfg.provider === 'openai_image') && imgCfg.apiKey);
+    const imgLabel = imgReady
+      ? (imgCfg.provider === 'hunyuan_v35' ? `混元生图 · ${(imgCfg.resolution || '2k').toUpperCase()}` : `生图 · ${imgCfg.model || 'API'}`)
+      : '配置混元生图';
     return `
-      <button type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border transition-colors ${active ? 'border-[var(--success)] text-[var(--success)] bg-[var(--card)]' : 'border-[var(--border)] text-[var(--muted-foreground)] bg-[var(--card)] hover:border-[var(--primary)] hover:text-[var(--foreground)]'}" data-action="open-gemini-settings">
-        <span class="w-1.5 h-1.5 rounded-full ${active ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}"></span>
-        <span>${uiEsc(active ? `${cfg.provider === 'gemini' ? 'Gemini' : 'AI'} · ${cfg.model || 'gemini-3.8-flash'}` : '配置 Gemini Key')}</span>
-      </button>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border transition-colors ${active ? 'border-[var(--success)] text-[var(--success)] bg-[var(--card)]' : 'border-[var(--border)] text-[var(--muted-foreground)] bg-[var(--card)] hover:border-[var(--primary)] hover:text-[var(--foreground)]'}" data-action="open-gemini-settings">
+          <span class="w-1.5 h-1.5 rounded-full ${active ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}"></span>
+          <span>${uiEsc(active ? `${cfg.provider === 'gemini' ? 'Gemini' : 'AI'} · ${cfg.model || 'gemini-3.8-flash'}` : '配置 Gemini Key')}</span>
+        </button>
+        <button type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border transition-colors ${imgReady ? 'border-[var(--success)] text-[var(--success)] bg-[var(--card)]' : 'border-[var(--border)] text-[var(--muted-foreground)] bg-[var(--card)] hover:border-[var(--primary)] hover:text-[var(--foreground)]'}" data-action="open-image-api-settings">
+          <span class="w-1.5 h-1.5 rounded-full ${imgReady ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}"></span>
+          <span>${uiEsc(imgLabel)}</span>
+        </button>
+      </div>
     `;
   }
   return `
@@ -3212,30 +3305,68 @@ function formatSettingsStatusBox(st) {
   return `<div class="p-2.5 rounded-xl border text-xs leading-relaxed ${cls}">${uiEsc(msg)}</div>`;
 }
 
+const HUNYUAN_CF_WORKER_SNIPPET = `export default {
+  async fetch(request) {
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    };
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+    const u = new URL(request.url);
+    if (u.pathname === '/proxy-image') {
+      const target = u.searchParams.get('url') || '';
+      if (!/^https:\\/\\//.test(target)) return new Response('Bad url', { status: 400, headers: cors });
+      const r = await fetch(target);
+      const h = new Headers(r.headers);
+      Object.entries(cors).forEach(([k, v]) => h.set(k, v));
+      return new Response(r.body, { status: r.status, headers: h });
+    }
+    const up = 'https://tokenhub.tencentmaas.com' + u.pathname + u.search;
+    const r = await fetch(up, {
+      method: request.method,
+      headers: {
+        'Content-Type': request.headers.get('Content-Type') || 'application/json',
+        'Authorization': request.headers.get('Authorization') || '',
+      },
+      body: request.method === 'POST' ? await request.text() : undefined,
+    });
+    const h = new Headers(r.headers);
+    Object.entries(cors).forEach(([k, v]) => h.set(k, v));
+    return new Response(r.body, { status: r.status, headers: h });
+  },
+};`;
+
 function renderSettingsModal() {
   if (!appState.settingsModal.open) return '';
   const cfg = appState.apiConfig;
+  const imgCfg = appState.imageApiConfig || DEFAULT_IMAGE_API_CONFIG;
   const sc = appState.syncConfig;
   const isGemini = (cfg.provider || 'gemini') === 'gemini';
+  const imgProv = imgCfg.provider || 'hunyuan_v35';
+  const isHunyuanImg = imgProv === 'hunyuan_v35';
+  const isOpenAiImg = imgProv === 'openai_image';
+  const hasAnyAiKeyForQr = Boolean((cfg.enabled && cfg.apiKey) || imgCfg.apiKey);
   const statusBoxHtml = formatSettingsStatusBox(appState.settingsModal.testStatus || '');
   const aiStatusBoxHtml = formatSettingsStatusBox(appState.settingsModal.aiTestStatus || '');
+  const imgStatusBoxHtml = formatSettingsStatusBox(appState.settingsModal.imgTestStatus || '');
 
   return `
     <div class="modal-backdrop">
       <div class="fixed inset-0" data-action="close-settings" aria-hidden="true"></div>
       <div class="modal-scroll relative z-10 w-full max-w-xl max-h-[90vh] overflow-y-auto bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 sm:p-5 space-y-4">
         <div class="flex items-center justify-between pb-3 border-b border-[var(--border)]">
-          <h2 class="text-base font-semibold text-[var(--foreground)]">Gemini 模型、云端同步与衣橱设置</h2>
+          <h2 class="text-base font-semibold text-[var(--foreground)]">AI 识图 / 混元生图、云端同步与衣橱设置</h2>
           <button type="button" class="p-1.5 rounded-lg hover:bg-[var(--content,var(--background))]" data-action="close-settings">${ICONS.close}</button>
         </div>
 
-        <!-- Highlighted Section 1: Google Gemini Multimodal AI -->
+        <!-- Highlighted Section 1: Google Gemini Multimodal AI (Vision + Stylist) -->
         <section id="gemini-settings-section" class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-3">
           <div class="flex items-start justify-between gap-2">
             <div>
               <h3 class="text-sm font-semibold text-[var(--foreground)] flex items-center gap-1.5">
                 ${ICONS.sparkles}
-                <span>Google Gemini 多模态模型（高精度拍照识图 + AI 造型顾问）</span>
+                <span>Google Gemini 多模态模型（免费拍照识图 + AI 造型顾问）</span>
               </h3>
               <p class="text-xs text-[var(--muted-foreground)] mt-0.5">API Key 仅保存在你的本机浏览器（绝不写入公开仓库），可随下方手机配对码一键带到手机</p>
             </div>
@@ -3301,7 +3432,98 @@ function renderSettingsModal() {
           ${aiStatusBoxHtml}
         </section>
 
-        <!-- Highlighted Section 2: GitHub Private Repo Sync & QR Pairing -->
+        <!-- Highlighted Section 2: Dedicated AI Lookbook Image Generation API (Tencent Hunyuan Hy-Image-3.5-preview) -->
+        <section id="image-api-settings-section" class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-semibold text-[var(--foreground)] flex items-center gap-1.5">
+                ${ICONS.image}
+                <span>AI 搭配生图接口（Look 效果图专用 · 推荐腾讯混元 Hy-Image-3.5-preview）</span>
+              </h3>
+              <p class="text-xs text-[var(--muted-foreground)] mt-0.5">与上方免费 Gemini 识图独立分工：识图用免费 Gemini，Look 生图走高性价比国内模型，支持多件实拍单品融合</p>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs space-y-1 text-[var(--muted-foreground)]">
+            <div class="flex items-center justify-between gap-2">
+              <strong class="text-[var(--foreground)]">腾讯云 TokenHub 混元 3.5 快速接入：</strong>
+              <a href="https://console.cloud.tencent.com/tokenhub/api-keys" target="_blank" rel="noopener noreferrer" class="text-[var(--link)] hover:underline font-medium shrink-0">打开 TokenHub 控制台 →</a>
+            </div>
+            <div>1. 粘贴你在腾讯云 TokenHub → <strong>API Key 管理</strong> 创建的 <code class="px-1 rounded bg-[var(--content,var(--background))]">sk-...</code> 密钥（仅存本机浏览器，不上传仓库）。</div>
+            <div>2. 推荐 <code class="px-1 rounded bg-[var(--content,var(--background))]">hy-image-v3.5-preview</code> + <strong>2K 超清</strong>（约 ¥0.15/张，4K 约 ¥0.20/张，单次自动附带最多 6 件单品实拍图）。</div>
+            <div>3. 生成的临时图会自动转存为超清本地图并随 GitHub 私有库永久同步。</div>
+          </div>
+
+          <form id="image-api-settings-form" class="space-y-2.5">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label class="text-xs text-[var(--muted-foreground)] space-y-1">
+                <span>生图服务商</span>
+                <select name="provider" class="field-input text-xs" data-action="image-api-provider-change">
+                  <option value="hunyuan_v35" ${isHunyuanImg ? 'selected' : ''}>腾讯混元 Hy-Image-3.5（推荐 · 多图融合）</option>
+                  <option value="gemini" ${imgProv === 'gemini' ? 'selected' : ''}>Google Gemini（需开通付费层）</option>
+                  <option value="openai_image" ${isOpenAiImg ? 'selected' : ''}>OpenAI 兼容生图（Seedream / CogView / 硅基流动）</option>
+                </select>
+              </label>
+              <label class="text-xs text-[var(--muted-foreground)] space-y-1">
+                <span>生图模型名称</span>
+                <input name="model" type="text" value="${uiEsc(imgCfg.model || (isHunyuanImg ? 'hy-image-v3.5-preview' : (isOpenAiImg ? 'doubao-seedream-4-5' : 'gemini-2.5-flash-image')))}" class="field-input text-xs" placeholder="${isHunyuanImg ? 'hy-image-v3.5-preview' : (isOpenAiImg ? 'doubao-seedream-4-5' : 'gemini-2.5-flash-image')}" />
+              </label>
+            </div>
+
+            ${isHunyuanImg ? `
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                <div class="space-y-1">
+                  <div class="text-xs text-[var(--muted-foreground)]">快捷切换混元模型</div>
+                  <div class="flex flex-wrap gap-1.5">
+                    ${['hy-image-v3.5-preview', 'hy-image-v3'].map(id => `
+                      <button type="button" class="chip-btn ${(imgCfg.model || 'hy-image-v3.5-preview') === id ? 'is-active' : ''}" data-action="select-hunyuan-model" data-val="${id}">${id}</button>
+                    `).join('')}
+                  </div>
+                </div>
+                <label class="text-xs text-[var(--muted-foreground)] space-y-1">
+                  <span>出图清晰度（3:4 竖版 Look）</span>
+                  <select name="resolution" class="field-input text-xs">
+                    ${IMAGE_RESOLUTION_PRESETS.map(p => `
+                      <option value="${p.id}" ${(imgCfg.resolution || '2k') === p.id ? 'selected' : ''}>${uiEsc(p.label)}</option>
+                    `).join('')}
+                  </select>
+                </label>
+              </div>
+            ` : ''}
+
+            <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
+              <span>${isHunyuanImg ? '腾讯云 TokenHub API Key（仅存本机浏览器）' : (isOpenAiImg ? '生图接口 API Key（仅存本机浏览器）' : 'Gemini 生图 Key（留空则复用上方 Gemini Key）')}</span>
+              <input name="apiKey" type="password" autocomplete="off" value="${uiEsc(imgCfg.apiKey || '')}" class="field-input text-xs" placeholder="${isHunyuanImg ? 'sk-...（在 TokenHub → API Key 管理复制）' : (isOpenAiImg ? 'sk-...' : '留空复用上方 Gemini Key')}" />
+            </label>
+
+            <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
+              <span>${isHunyuanImg ? '生图反代地址（可直连时留空；若浏览器报跨域 CORS 拦截则填 Cloudflare Worker 地址）' : (isOpenAiImg ? '生图接口 Base URL（如 https://ark.cn-beijing.volces.com/api/v3）' : '自定义反向代理地址（留空直连官方）')}</span>
+              <input name="baseUrl" type="url" value="${uiEsc(imgCfg.baseUrl || '')}" class="field-input text-xs" placeholder="${isHunyuanImg ? '留空直连 tokenhub.tencentmaas.com；跨域时填 https://xxx.workers.dev' : (isOpenAiImg ? 'https://ark.cn-beijing.volces.com/api/v3' : '留空直连 Google 官方 API')}" />
+            </label>
+
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              <button type="button" id="btn-test-image-api" class="btn-secondary touch-target" data-action="test-image-api-config" ${appState.settingsModal.imgTestBusy ? 'disabled' : ''}>${appState.settingsModal.imgTestBusy ? '生图测试中…' : '测试生图 (1张)'}</button>
+              <button type="submit" id="btn-save-image-api" class="btn-primary touch-target" ${appState.settingsModal.imgTestBusy ? 'disabled' : ''}>保存生图配置</button>
+            </div>
+          </form>
+
+          ${imgStatusBoxHtml}
+
+          ${isHunyuanImg ? `
+            <details class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs text-[var(--muted-foreground)]">
+              <summary class="cursor-pointer font-medium text-[var(--foreground)] select-none">如遇浏览器跨域拦截（CORS），点此展开 1 分钟免费 Cloudflare Worker 转发代码</summary>
+              <div class="mt-2 space-y-2">
+                <p class="leading-relaxed">纯静态网页直连腾讯云 TokenHub 或下载 COS 临时图时，若被浏览器 CORS 安全策略拦截，可在 <a href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer" class="text-[var(--link)] hover:underline">Cloudflare Workers</a>（免费每天 10 万次）新建一个 Worker，粘贴下方代码部署，再把生成的 <code class="px-1 rounded bg-[var(--content,var(--background))]">https://xxx.workers.dev</code> 填到上方「生图反代地址」即可。</p>
+                <div class="flex justify-end">
+                  <button type="button" class="btn-secondary !py-1 !px-2.5 text-[11px]" data-action="copy-cf-worker-code">一键复制 Worker 代码</button>
+                </div>
+                <pre class="p-2.5 rounded-lg bg-[var(--content,var(--background))] border border-[var(--border)] overflow-x-auto text-[11px] leading-relaxed text-[var(--foreground)]"><code>${uiEsc(HUNYUAN_CF_WORKER_SNIPPET)}</code></pre>
+              </div>
+            </details>
+          ` : ''}
+        </section>
+
+        <!-- Highlighted Section 3: GitHub Private Repo Sync & QR Pairing -->
         <section class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-3">
           <div class="flex items-start justify-between gap-2">
             <div>
@@ -3363,15 +3585,15 @@ function renderSettingsModal() {
                 ${ICONS.qr}
                 <span>手机一扫即连 · 免手动输入 Token</span>
               </div>
-              ${cfg.enabled && cfg.apiKey ? `
+              ${hasAnyAiKeyForQr ? `
                 <label class="inline-flex items-center justify-center gap-1.5 text-xs text-[var(--foreground)] cursor-pointer">
                   <input type="checkbox" ${appState.settingsModal.includeAiInQr ? 'checked' : ''} class="accent-[var(--primary)]" data-action="toggle-qr-ai" />
-                  <span>配对二维码同时同步 Gemini API Key 到手机</span>
+                  <span>配对二维码同时同步 AI 识图与生图 Key 到手机</span>
                 </label>
               ` : ''}
               <canvas id="pairing-qr-canvas" class="mx-auto rounded-xl border border-[var(--border)] bg-white p-2"></canvas>
               <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
-                用手机系统相机 / 浏览器扫描上方二维码，将自动导入同款私有库${cfg.enabled && cfg.apiKey && appState.settingsModal.includeAiInQr ? '与 Gemini ' : ''}配置（链接含专属访问令牌，请勿公开转发截图）。
+                用手机系统相机 / 浏览器扫描上方二维码，将自动导入同款私有库${hasAnyAiKeyForQr && appState.settingsModal.includeAiInQr ? '与 AI 识图/生图 ' : ''}配置（链接含专属访问令牌，请勿公开转发截图）。
               </p>
               <button type="button" class="btn-secondary w-full justify-center touch-target" data-action="copy-pairing-url">复制手机配对链接</button>
             </div>
@@ -3588,7 +3810,8 @@ function render() {
     const cfg = getSyncDraftConfigFromDom();
     if (cfg.token) {
       const aiCfg = appState.settingsModal.includeAiInQr ? getAiDraftConfigFromDom() : null;
-      const pairingUrl = buildPairingUrl(cfg, getPairingBaseUrl(), aiCfg);
+      const imgCfg = appState.settingsModal.includeAiInQr ? getImageApiDraftConfigFromDom() : null;
+      const pairingUrl = buildPairingUrl(cfg, getPairingBaseUrl(), aiCfg, imgCfg);
       appState.settingsModal.pairingUrl = pairingUrl;
       renderQrToCanvas(qrCanvas, pairingUrl, 192);
     }
@@ -4088,7 +4311,7 @@ function bindEvents() {
           showToast(`已更新搭配「${nameVal}」`);
           appState.activeTab = 'outfits';
           render();
-          if (shouldAutoGen && !target.imageDataUrl && appState.apiConfig?.enabled && appState.apiConfig?.apiKey) {
+          if (shouldAutoGen && !target.imageDataUrl && resolveEffectiveImageConfig(appState.apiConfig, appState.imageApiConfig)) {
             handleGenerateOutfitLook(target.id, savedLookOpts);
           }
           return;
@@ -4122,7 +4345,7 @@ function bindEvents() {
       showToast(`已保存「${nameVal}」至搭配库`);
       appState.activeTab = 'outfits';
       render();
-      if (shouldAutoGen && !newOutfit.imageDataUrl && appState.apiConfig?.enabled && appState.apiConfig?.apiKey) {
+      if (shouldAutoGen && !newOutfit.imageDataUrl && resolveEffectiveImageConfig(appState.apiConfig, appState.imageApiConfig)) {
         handleGenerateOutfitLook(newOutfit.id, savedLookOpts);
       }
       return;
@@ -4425,15 +4648,19 @@ function bindEvents() {
     }
 
     // Settings modal actions
-    if (action === 'open-settings' || action === 'open-gemini-settings') {
+    if (action === 'open-settings' || action === 'open-gemini-settings' || action === 'open-image-api-settings') {
       appState.uploadModal.open = false;
       appState.settingsModal.open = true;
       appState.settingsModal.confirmReset = false;
       appState.settingsModal.testStatus = '';
       appState.settingsModal.aiTestStatus = '';
+      appState.settingsModal.imgTestStatus = '';
       render();
       if (action === 'open-gemini-settings') {
         const el = document.getElementById('gemini-settings-section');
+        if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (action === 'open-image-api-settings') {
+        const el = document.getElementById('image-api-settings-section');
         if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
       return;
@@ -4460,6 +4687,24 @@ function bindEvents() {
       const draft = getAiDraftConfigFromDom();
       appState.apiConfig = { ...appState.apiConfig, ...draft, provider: 'gemini', model: btn.dataset.val || 'gemini-3.8-flash' };
       render();
+      return;
+    }
+    if (action === 'test-image-api-config') {
+      handleTestImageApiFromModal();
+      return;
+    }
+    if (action === 'select-hunyuan-model') {
+      const draft = getImageApiDraftConfigFromDom();
+      appState.imageApiConfig = { ...appState.imageApiConfig, ...draft, provider: 'hunyuan_v35', model: btn.dataset.val || 'hy-image-v3.5-preview' };
+      render();
+      return;
+    }
+    if (action === 'copy-cf-worker-code') {
+      navigator.clipboard?.writeText(HUNYUAN_CF_WORKER_SNIPPET).then(() => {
+        showToast('已复制 Cloudflare Worker 转发代码，去 Cloudflare Workers 粘贴部署即可');
+      }).catch(() => {
+        showToast('请手动长按选中上方代码块复制', 'warning');
+      });
       return;
     }
     if (action === 'copy-pairing-url') {
@@ -4721,6 +4966,20 @@ function bindEvents() {
       };
       appState.settingsModal.aiTestStatus = '';
       render();
+    } else if (action === 'image-api-provider-change') {
+      const draft = getImageApiDraftConfigFromDom();
+      const nextProvider = t.value === 'gemini' ? 'gemini' : (t.value === 'openai_image' ? 'openai_image' : 'hunyuan_v35');
+      const defaultModel = nextProvider === 'hunyuan_v35'
+        ? 'hy-image-v3.5-preview'
+        : (nextProvider === 'openai_image' ? 'doubao-seedream-4-5' : 'gemini-2.5-flash-image');
+      appState.imageApiConfig = {
+        ...appState.imageApiConfig,
+        ...draft,
+        provider: nextProvider,
+        model: defaultModel,
+      };
+      appState.settingsModal.imgTestStatus = '';
+      render();
     } else if (action === 'toggle-qr-ai') {
       appState.settingsModal.includeAiInQr = Boolean(t.checked);
       render();
@@ -4852,6 +5111,30 @@ function bindEvents() {
         ? `ok:已保存并启用 ${provider === 'gemini' ? 'Google Gemini' : 'AI'}（${appState.apiConfig.model}），仅保存在本机浏览器。`
         : 'info:已保存配置（当前已关闭外部模型，将使用本地离线引擎）。';
       showToast(nextEnabled ? `已启用 ${provider === 'gemini' ? 'Gemini' : 'AI'} (${appState.apiConfig.model})` : 'AI 配置已保存在本地浏览器');
+      render();
+      return;
+    }
+
+    if (form.id === 'image-api-settings-form') {
+      const draft = getImageApiDraftConfigFromDom();
+      if (draft.provider !== 'gemini' && !draft.apiKey) {
+        appState.settingsModal.imgTestStatus = 'err:请先粘贴生图 API Key（例如腾讯云 TokenHub 的 sk-...）';
+        render();
+        return;
+      }
+      if (draft.provider === 'openai_image' && !draft.baseUrl) {
+        appState.settingsModal.imgTestStatus = 'err:OpenAI 兼容生图模式需要填写接口 Base URL（如火山方舟/智谱地址）';
+        render();
+        return;
+      }
+      appState.imageApiConfig = { ...DEFAULT_IMAGE_API_CONFIG, ...draft };
+      persistState(false);
+      const provName = draft.provider === 'hunyuan_v35'
+        ? '腾讯混元'
+        : (draft.provider === 'openai_image' ? 'OpenAI 兼容生图' : 'Google Gemini');
+      const resInfo = draft.provider === 'hunyuan_v35' ? ` · ${(draft.resolution || '2k').toUpperCase()}` : '';
+      appState.settingsModal.imgTestStatus = `ok:已保存生图配置：${provName}（${draft.model}${resInfo}），仅保存在本机浏览器。现在可直接点击「测试生图」或去搭配库生成 Look！`;
+      showToast(`已保存生图配置：${provName} (${draft.model})`);
       render();
     }
   });
@@ -5080,6 +5363,9 @@ async function initApp() {
         appState.apiConfig = mergedAi;
       }
     }
+    if (saved.imageApiConfig) {
+      appState.imageApiConfig = { ...DEFAULT_IMAGE_API_CONFIG, ...saved.imageApiConfig };
+    }
     if (saved.syncConfig) appState.syncConfig = { ...DEFAULT_SYNC_CONFIG, ...saved.syncConfig };
     appState.starterPurgedV1 = Boolean(saved.starterPurgedV1);
 
@@ -5118,15 +5404,19 @@ async function initApp() {
 
   const paired = consumePairingHash();
   if (paired) {
-    const { apiConfig: pairedAi, ...pairedSync } = paired;
+    const { apiConfig: pairedAi, imageApiConfig: pairedImg, ...pairedSync } = paired;
     appState.syncConfig = { ...appState.syncConfig, ...pairedSync };
     if (pairedAi && pairedAi.apiKey) {
       appState.apiConfig = { ...DEFAULT_AI_CONFIG, ...pairedAi };
     }
+    if (pairedImg && pairedImg.apiKey) {
+      appState.imageApiConfig = { ...DEFAULT_IMAGE_API_CONFIG, ...pairedImg };
+    }
     appState.syncState = { status: 'syncing', message: '配对成功 · 同步中', detail: '' };
     persistState(false);
-    showToast(pairedAi?.apiKey
-      ? '已通过扫码完成云端与 Gemini 配对，正在拉取你的衣橱…'
+    const hasPairedAi = Boolean(pairedAi?.apiKey || pairedImg?.apiKey);
+    showToast(hasPairedAi
+      ? '已通过扫码完成云端与 AI 识图/生图配对，正在拉取你的衣橱…'
       : '已通过扫码完成云端配对，正在拉取你的衣橱…');
   } else if (appState.syncConfig.enabled && appState.syncConfig.token) {
     appState.syncState = {
