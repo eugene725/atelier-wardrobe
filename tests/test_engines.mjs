@@ -34,6 +34,9 @@ import {
   batchDeleteOutfits,
   batchUpdateItemsMetadata,
   batchUpdateOutfitsMetadata,
+  scoreGarmentDuplicate,
+  findBestDuplicateItem,
+  resolveUploadDraftsCommit,
 } from '../src/batch-ops.js';
 
 function createCanvasBuffer(w, h, bgRgb) {
@@ -1151,5 +1154,136 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Batch multi-select delete, orphan cleanup, tombstones & metadata updates');
 }
 
-console.log('\nALL 27 TESTS PASSED!');
+// 28. Smart Duplicate Item Detection & Look Auto-Linking to Existing Wardrobe Items
+{
+  const existingItems = [
+    {
+      id: 'exist_jeans',
+      name: '浅蓝直筒牛仔裤',
+      category: '下装',
+      subCategory: '牛仔裤',
+      seasons: ['春', '秋', '冬'],
+      color: { name: '浅蓝', hex: '#90A6BE', family: '蓝丹宁' },
+      fabric: '水洗丹宁',
+      pattern: '纯色',
+      warmth: 3,
+      imageDataUrl: 'data:image/jpeg;base64,OLDJEANS',
+    },
+    {
+      id: 'exist_sneaker',
+      name: '白色极简低帮板鞋',
+      category: '鞋履',
+      subCategory: '板鞋',
+      seasons: ['春', '夏', '秋'],
+      color: { name: '纯白', hex: '#F3F3EF', family: '黑白灰' },
+      fabric: '头层牛皮',
+      pattern: '纯色',
+      warmth: 2,
+      imageDataUrl: 'data:image/jpeg;base64,OLDSHOE',
+    },
+    {
+      id: 'exist_shirt',
+      name: '白色牛津纺长袖衬衫',
+      category: '上装',
+      subCategory: '衬衫',
+      seasons: ['春', '秋'],
+      color: { name: '白色', hex: '#F5F5F2', family: '黑白灰' },
+      fabric: '纯棉',
+      pattern: '纯色',
+      warmth: 2,
+    },
+  ];
+
+  // Should match existing jeans with high confidence
+  const draftJeans = {
+    name: '浅蓝水洗直筒牛仔长裤',
+    category: '下装',
+    subCategory: '牛仔裤',
+    color: { name: '浅丹宁蓝', hex: '#98ACC2', family: '蓝丹宁' },
+    fabric: '丹宁',
+    pattern: '纯色',
+  };
+  const jeansMatch = findBestDuplicateItem(draftJeans, existingItems);
+  assert.ok(jeansMatch && jeansMatch.item.id === 'exist_jeans' && jeansMatch.score >= 72, 'Should auto-match similar light-blue jeans');
+
+  // Must NOT falsely match a white T-shirt to a white Oxford shirt (distinct garment sub-type)
+  const draftWhiteTee = {
+    name: '白色圆领短袖T恤',
+    category: '上装',
+    subCategory: 'T恤',
+    color: { name: '纯白', hex: '#F4F4F0', family: '黑白灰' },
+    fabric: '纯棉',
+    pattern: '纯色',
+  };
+  const falseShirtMatch = findBestDuplicateItem(draftWhiteTee, existingItems);
+  assert.equal(falseShirtMatch, null, 'White T-shirt must NOT falsely auto-match white Oxford shirt');
+
+  // Must NOT falsely match black jeans to light-blue jeans (color clash)
+  const draftBlackJeans = {
+    name: '黑色直筒牛仔裤',
+    category: '下装',
+    subCategory: '牛仔裤',
+    color: { name: '纯黑', hex: '#1E1E20', family: '黑白灰' },
+    fabric: '丹宁',
+    pattern: '纯色',
+  };
+  assert.ok(scoreGarmentDuplicate(draftBlackJeans, existingItems[0]).score < 60, 'Black jeans must not match light-blue jeans');
+
+  // Commit a 3-piece Look where 2 items reuse existing wardrobe items and 1 item is new
+  const drafts = [
+    {
+      ...draftWhiteTee,
+      seasons: ['夏'],
+      warmth: 1,
+      sourceGroupId: 'grp_look_1',
+      sourceOutfitName: '白T浅蓝牛仔清爽Look',
+      sourceImageDataUrl: 'data:image/jpeg;base64,NEWLOOKPHOTO',
+      imageDataUrl: 'data:image/jpeg;base64,NEWTEE',
+      linkedExistingItemId: '',
+    },
+    {
+      ...draftJeans,
+      seasons: ['春', '秋'],
+      warmth: 3,
+      sourceGroupId: 'grp_look_1',
+      sourceOutfitName: '白T浅蓝牛仔清爽Look',
+      sourceImageDataUrl: 'data:image/jpeg;base64,NEWLOOKPHOTO',
+      imageDataUrl: 'data:image/jpeg;base64,CROPJEANS',
+      linkedExistingItemId: 'exist_jeans',
+    },
+    {
+      name: '白色低帮运动板鞋',
+      category: '鞋履',
+      subCategory: '板鞋',
+      seasons: ['春', '夏', '秋'],
+      warmth: 2,
+      sourceGroupId: 'grp_look_1',
+      sourceOutfitName: '白T浅蓝牛仔清爽Look',
+      sourceImageDataUrl: 'data:image/jpeg;base64,NEWLOOKPHOTO',
+      imageDataUrl: 'data:image/jpeg;base64,CROPSHOE',
+      linkedExistingItemId: 'exist_sneaker',
+    },
+  ];
+
+  const committed = resolveUploadDraftsCommit(drafts, existingItems, {
+    saveAsOutfit: true,
+    nowIso: '2026-12-12T16:55:00.000Z',
+    makeItemId: (i) => `new_item_${i}`,
+    makeOutfitId: (i) => `new_outfit_${i}`,
+  });
+
+  assert.equal(committed.createdItems.length, 1, 'Only the genuinely new T-shirt should be created');
+  assert.equal(committed.reusedItems.length, 2, 'Jeans and sneakers should reuse existing items without duplication');
+  assert.equal(committed.createdOutfits.length, 1, 'New Look outfit should still be created');
+  assert.deepEqual(
+    committed.createdOutfits[0].itemIds,
+    ['new_item_1', 'exist_jeans', 'exist_sneaker'],
+    'New Look must link both the newly created item and the previously existing items'
+  );
+  assert.equal(committed.createdOutfits[0].imageDataUrl, 'data:image/jpeg;base64,NEWLOOKPHOTO');
+  assert.equal(existingItems[0].imageDataUrl, 'data:image/jpeg;base64,OLDJEANS', 'Existing item HD photo must not be overwritten');
+  console.log('PASS: Smart duplicate garment detection & Look auto-linking to existing items');
+}
+
+console.log('\nALL 28 TESTS PASSED!');
 

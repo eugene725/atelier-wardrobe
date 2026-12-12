@@ -7419,6 +7419,359 @@ function batchUpdateOutfitsMetadata(outfits, idsToUpdate, patch = {}, nowIso = n
   return { outfits: nextOutfits, updatedCount };
 }
 
+// ---------- Smart Garment Deduplication & Existing-Item Linking ----------
+
+const GARMENT_TYPE_GROUPS = [
+  ['t恤', '短袖', '打底衫', 'tee', 'polo'],
+  ['衬衫', '衬衣', 'shirt'],
+  ['卫衣', '帽衫', 'hoodie', '套头衫'],
+  ['针织', '毛衣', '开衫', '羊绒衫', 'knit'],
+  ['西装', '西服', 'blazer'],
+  ['风衣', '大衣', '呢大衣', 'coat', 'trench'],
+  ['夹克', '外套', '皮衣', '棒球服', '冲锋衣', '棉服', '羽绒服', 'jacket'],
+  ['马甲', '背心', 'vest'],
+  ['牛仔裤', '丹宁裤', 'jeans'],
+  ['西裤', '休闲裤', '直筒裤', '阔腿裤', '工装裤', '卫裤', '长裤', 'trousers', 'pants'],
+  ['短裤', '五分裤', 'shorts'],
+  ['半身裙', '百褶裙', '长裙', '短裙', 'skirt'],
+  ['连衣裙', '吊带裙', '衬衫裙', 'dress'],
+  ['运动鞋', '板鞋', '跑鞋', '帆布鞋', '小白鞋', '德训鞋', '老爹鞋', '球鞋', 'sneaker'],
+  ['皮鞋', '乐福鞋', '牛津鞋', '德比鞋', '豆豆鞋', 'loafer', 'oxford'],
+  ['靴', '切尔西', '马丁靴', '短靴', '长靴', 'boot'],
+  ['凉鞋', '拖鞋', '勃肯', 'sandal'],
+  ['托特包', '手提包', '单肩包', '腋下包', '斜挎包', '双肩包', '背包', '邮差包', 'tote', 'bag'],
+  ['帽子', '鸭舌帽', '棒球帽', '渔夫帽', '毛线帽', 'cap', 'hat'],
+  ['围巾', '丝巾', '披肩', 'scarf'],
+  ['腰带', '皮带', 'belt'],
+];
+
+const COLOR_SYNONYM_GROUPS = [
+  ['黑', '炭黑', '纯黑', '乌黑', 'black'],
+  ['白', '纯白', '米白', '象牙白', '乳白', '奶白', 'white', 'ivory'],
+  ['灰', '深灰', '炭灰', '浅灰', '银灰', '烟灰', '麻灰', '燕麦灰', 'grey', 'gray'],
+  ['藏青', '藏蓝', '深蓝', '海军蓝', '墨蓝', '午夜蓝', 'navy'],
+  ['浅蓝', '天蓝', '水洗蓝', '丹宁蓝', '雾霾蓝', '牛仔蓝', '宝蓝', '蓝', 'blue', 'denim'],
+  ['卡其', '米色', '燕麦', '杏色', '沙色', '米杏', '驼色', '奶茶', 'beige', 'khaki', 'oat'],
+  ['棕', '咖啡', '焦糖', '深棕', '栗色', '美拉德', '茶色', 'brown', 'camel'],
+  ['绿', '军绿', '橄榄绿', '墨绿', '鼠尾草', '森绿', 'green', 'olive'],
+  ['红', '酒红', '勃艮第', '砖红', '枣红', '粉', 'red', 'burgundy'],
+  ['黄', '姜黄', '鹅黄', '橘', '橙', 'yellow', 'orange'],
+  ['紫', '香芋紫', '薰衣草', 'purple'],
+];
+
+const FABRIC_KEYWORDS = [
+  '纯棉', '精梳棉', '全棉', '棉', '丹宁', '牛仔', '羊绒', '羊毛', '美利奴',
+  '亚麻', '真丝', '桑蚕丝', '雪纺', '丝绒', '灯芯绒', '麂皮', '翻毛皮',
+  '头层牛皮', '牛皮', '羊皮', '真皮', '皮革', '尼龙', '冲锋', '摇粒绒', '混纺',
+];
+
+function normGarmentText(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\s·\-_/()（）【】[\]「」.,，。!！?？]+/g, '');
+}
+
+function hexToRgbTuple(hex) {
+  const m = String(hex || '').trim().match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function detectKeywordGroup(text, groups) {
+  const norm = normGarmentText(text);
+  if (!norm) return -1;
+  for (let gi = 0; gi < groups.length; gi++) {
+    for (const kw of groups[gi]) {
+      if (norm.includes(kw)) return gi;
+    }
+  }
+  return -1;
+}
+
+function diceBigrams(a, b) {
+  const na = normGarmentText(a);
+  const nb = normGarmentText(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  if (na.length < 2 || nb.length < 2) return na === nb ? 1 : 0;
+  const mapA = new Map();
+  for (let i = 0; i < na.length - 1; i++) {
+    const bg = na.slice(i, i + 2);
+    mapA.set(bg, (mapA.get(bg) || 0) + 1);
+  }
+  let overlap = 0;
+  for (let i = 0; i < nb.length - 1; i++) {
+    const bg = nb.slice(i, i + 2);
+    const cnt = mapA.get(bg) || 0;
+    if (cnt > 0) {
+      overlap++;
+      mapA.set(bg, cnt - 1);
+    }
+  }
+  return (2 * overlap) / (na.length - 1 + nb.length - 1);
+}
+
+function scoreGarmentDuplicate(draft, existingItem) {
+  if (!draft || !existingItem) return { score: 0, reasons: [] };
+  if (draft.category && existingItem.category && draft.category !== existingItem.category) {
+    return { score: 0, reasons: [] };
+  }
+
+  const dName = normGarmentText(draft.name);
+  const eName = normGarmentText(existingItem.name);
+  if (dName && eName && dName === eName) {
+    return { score: 98, reasons: ['名称完全一致'] };
+  }
+
+  let score = 0;
+  const reasons = [];
+
+  // 1. Garment sub-type match / mismatch guard (up to +36, or -35 mismatch)
+  const dTypeText = `${draft.subCategory || ''} ${draft.name || ''}`;
+  const eTypeText = `${existingItem.subCategory || ''} ${existingItem.name || ''}`;
+  const dTypeGrp = detectKeywordGroup(dTypeText, GARMENT_TYPE_GROUPS);
+  const eTypeGrp = detectKeywordGroup(eTypeText, GARMENT_TYPE_GROUPS);
+  const dSub = normGarmentText(draft.subCategory);
+  const eSub = normGarmentText(existingItem.subCategory);
+
+  if (dSub && eSub && dSub === eSub) {
+    score += 36;
+    reasons.push(`同品类(${existingItem.subCategory})`);
+  } else if (dTypeGrp >= 0 && eTypeGrp >= 0) {
+    if (dTypeGrp === eTypeGrp) {
+      score += 34;
+      reasons.push('同款型');
+    } else {
+      score -= 35;
+    }
+  } else if (draft.category && draft.category === existingItem.category) {
+    score += 14;
+  }
+
+  // 2. Color similarity (name synonym group + RGB distance + color family, up to +36, or -30 clash)
+  const dColorText = `${draft.color?.name || ''} ${draft.name || ''}`;
+  const eColorText = `${existingItem.color?.name || ''} ${existingItem.name || ''}`;
+  const dColGrp = detectKeywordGroup(dColorText, COLOR_SYNONYM_GROUPS);
+  const eColGrp = detectKeywordGroup(eColorText, COLOR_SYNONYM_GROUPS);
+  const dRgb = hexToRgbTuple(draft.color?.hex);
+  const eRgb = hexToRgbTuple(existingItem.color?.hex);
+  const rgbDist = dRgb && eRgb
+    ? Math.hypot(dRgb[0] - eRgb[0], dRgb[1] - eRgb[1], dRgb[2] - eRgb[2])
+    : null;
+  const sameFamily = Boolean(draft.color?.family && draft.color.family === existingItem.color?.family);
+
+  let colorMatched = false;
+  if (dColGrp >= 0 && dColGrp === eColGrp) {
+    score += 36;
+    reasons.push(`同色(${existingItem.color?.name || draft.color?.name || '近色'})`);
+    colorMatched = true;
+  } else if (rgbDist !== null && rgbDist <= 42) {
+    score += 34;
+    reasons.push('色值高度相近');
+    colorMatched = true;
+  } else if (rgbDist !== null && rgbDist <= 78 && sameFamily) {
+    score += 28;
+    reasons.push(`同色系(${existingItem.color?.family})`);
+    colorMatched = true;
+  } else if (sameFamily && (dColGrp < 0 || eColGrp < 0)) {
+    score += 22;
+    reasons.push(`同色系(${existingItem.color?.family})`);
+    colorMatched = true;
+  } else if (rgbDist !== null && rgbDist <= 70) {
+    score += 22;
+    reasons.push('色值接近');
+    colorMatched = true;
+  } else if ((dColGrp >= 0 && eColGrp >= 0 && dColGrp !== eColGrp) || (rgbDist !== null && rgbDist > 145 && !sameFamily)) {
+    score -= 30;
+  }
+
+  // 3. Name bigram overlap (up to +22)
+  const nameSim = diceBigrams(draft.name, existingItem.name);
+  if (nameSim >= 0.72) {
+    score += 22;
+    reasons.push('名称高度相似');
+  } else if (nameSim >= 0.45) {
+    score += Math.round(nameSim * 24);
+  } else if (nameSim >= 0.25) {
+    score += Math.round(nameSim * 16);
+  }
+
+  // 4. Fabric & pattern bonus (up to +10)
+  const dFabText = `${draft.fabric || ''} ${draft.name || ''}`;
+  const eFabText = `${existingItem.fabric || ''} ${existingItem.name || ''}`;
+  const sharedFab = FABRIC_KEYWORDS.find(kw => dFabText.includes(kw) && eFabText.includes(kw));
+  if (sharedFab) {
+    score += 6;
+    reasons.push(`同面料(${sharedFab})`);
+  }
+  if (draft.pattern && existingItem.pattern && draft.pattern === existingItem.pattern) {
+    score += 4;
+  }
+
+  // If color didn't match at all and name isn't very similar, cap below auto-match threshold
+  if (!colorMatched && nameSim < 0.75) {
+    score = Math.min(score, 58);
+  }
+
+  return {
+    score: Math.max(0, Math.min(99, Math.round(score))),
+    reasons,
+  };
+}
+
+function findDuplicateItemCandidates(draft, existingItems, { minScore = 48, limit = 4 } = {}) {
+  const list = Array.isArray(existingItems) ? existingItems : [];
+  const scored = [];
+  for (const item of list) {
+    if (!item || !item.id) continue;
+    const { score, reasons } = scoreGarmentDuplicate(draft, item);
+    if (score >= minScore) {
+      scored.push({ item, score, reasons });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit);
+}
+
+function findBestDuplicateItem(draft, existingItems, autoThreshold = 72) {
+  const cands = findDuplicateItemCandidates(draft, existingItems, { minScore: autoThreshold, limit: 1 });
+  return cands.length > 0 ? cands[0] : null;
+}
+
+function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
+  const {
+    saveAsOutfit = true,
+    nowIso = new Date().toISOString(),
+    makeItemId = (idx) => `item_${idx}`,
+    makeOutfitId = (idx) => `outfit_${idx}`,
+    seasonsOrder = ['春', '夏', '秋', '冬'],
+    autoDedupeWithinBatch = true,
+  } = options;
+
+  const itemById = new Map((existingItems || []).filter(Boolean).map(it => [it.id, it]));
+  const workingPool = [...(existingItems || []).filter(Boolean)];
+  const createdItems = [];
+  const reusedItems = [];
+  const groupCommitted = new Map();
+  let nextIdx = 1;
+
+  for (const d of (drafts || [])) {
+    let targetItem = null;
+    const explicitId = String(d.linkedExistingItemId || '').trim();
+    if (explicitId && itemById.has(explicitId)) {
+      targetItem = itemById.get(explicitId);
+    } else if (!d.forceCreateNew && autoDedupeWithinBatch) {
+      // Check against items already created earlier in the same upload batch (e.g., 2 Look photos sharing the same jeans)
+      const batchMatch = findBestDuplicateItem(d, createdItems, 78);
+      if (batchMatch) {
+        targetItem = batchMatch.item;
+      }
+    }
+
+    if (targetItem) {
+      // Reuse existing garment without creating a duplicate; backfill missing photo only if empty
+      if (!targetItem.imageDataUrl && d.imageDataUrl) {
+        targetItem.imageDataUrl = d.imageDataUrl;
+        targetItem.updatedAt = nowIso;
+      }
+      reusedItems.push(targetItem);
+    } else {
+      const newItem = {
+        id: makeItemId(nextIdx++),
+        name: (d.name || '未命名单品').trim(),
+        category: d.category,
+        subCategory: d.subCategory || d.category,
+        seasons: d.seasons?.length ? [...d.seasons] : ['春', '秋'],
+        color: { ...(d.color || {}) },
+        secondaryHex: d.secondaryHex || '',
+        pattern: d.pattern || '纯色',
+        fabric: d.fabric || '混纺面料',
+        warmth: Number(d.warmth) || 2,
+        silhouette: d.silhouette || 'regular',
+        style: d.style || '极简通勤',
+        occasions: d.occasions || ['日常通勤', '周末漫步'],
+        brand: (d.brand || '').trim(),
+        price: d.price ? Number(d.price) : 0,
+        wearCount: 0,
+        lastWorn: '',
+        artSpec: d.artSpec || null,
+        imageDataUrl: d.imageDataUrl || '',
+        cutoutDataUrl: d.cutoutDataUrl || '',
+        useCutout: Boolean(d.useCutout),
+        notes: `自动识别入库（${d.engineLabel || 'AI 识图'}，置信度 ${d.confidence || 90}%）`,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      createdItems.push(newItem);
+      workingPool.unshift(newItem);
+      itemById.set(newItem.id, newItem);
+      targetItem = newItem;
+    }
+
+    if (d.sourceGroupId) {
+      if (!groupCommitted.has(d.sourceGroupId)) {
+        groupCommitted.set(d.sourceGroupId, {
+          outfitName: d.sourceOutfitName || '',
+          sourceImageDataUrl: d.sourceImageDataUrl || '',
+          items: [],
+          itemIdSet: new Set(),
+        });
+      }
+      const grpEntry = groupCommitted.get(d.sourceGroupId);
+      if (!grpEntry.sourceImageDataUrl && d.sourceImageDataUrl) {
+        grpEntry.sourceImageDataUrl = d.sourceImageDataUrl;
+      }
+      if (!grpEntry.itemIdSet.has(targetItem.id)) {
+        grpEntry.itemIdSet.add(targetItem.id);
+        grpEntry.items.push(targetItem);
+      }
+    }
+  }
+
+  const createdOutfits = [];
+  let outfitIdx = 1;
+  if (saveAsOutfit) {
+    for (const grp of groupCommitted.values()) {
+      if (grp.items.length < 2) continue;
+      const seasonCounts = {};
+      for (const it of grp.items) {
+        for (const s of (it.seasons || [])) seasonCounts[s] = (seasonCounts[s] || 0) + 1;
+      }
+      const sharedSeasons = seasonsOrder.filter(s => (seasonCounts[s] || 0) >= Math.ceil(grp.items.length * 0.5));
+      const avgWarmth = grp.items.reduce((acc, it) => acc + (it.warmth || 2), 0) / grp.items.length;
+      const tempRange = avgWarmth >= 3.5 ? [4, 14] : (avgWarmth <= 1.6 ? [22, 32] : [14, 24]);
+      const primaryStyle = grp.items[0]?.style || '日常休闲';
+      const primaryOcc = grp.items[0]?.occasions?.[0] || '日常通勤';
+      const fallbackName = grp.items.slice(0, 2).map(it => it.subCategory || it.name).join(' × ') + '穿搭';
+      createdOutfits.push({
+        id: makeOutfitId(outfitIdx++),
+        name: grp.outfitName || fallbackName,
+        itemIds: grp.items.map(it => it.id),
+        seasons: sharedSeasons.length ? sharedSeasons : ['春', '秋'],
+        occasion: primaryOcc,
+        style: primaryStyle,
+        tempRange,
+        rating: 5,
+        wearCount: 0,
+        lastWorn: '',
+        imageDataUrl: grp.sourceImageDataUrl || '',
+        aiGeneratedLook: false,
+        notes: grp.sourceImageDataUrl ? '由全身穿搭照自动拆出单品并关联超清 Look 原图' : '由全身穿搭照自动拆出并关联建档',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  return {
+    createdItems,
+    reusedItems,
+    createdOutfits,
+  };
+}
+
+
 
 // --- app.js ---
 const STARTER_ITEM_ID_SET = new Set(STARTER_ITEMS.map(i => i.id));
@@ -8653,7 +9006,11 @@ function commitNotionImport() {
 
   for (const rawItem of nd.items) {
     const key = `${norm(rawItem.name)}|${rawItem.category}`;
-    const existing = existingByNameCat.get(key);
+    let existing = existingByNameCat.get(key);
+    if (!existing) {
+      const fuzzy = findBestDuplicateItem(rawItem, appState.items, 82);
+      if (fuzzy) existing = fuzzy.item;
+    }
     if (existing) {
       idRemap.set(rawItem.id, existing.id);
       if (rawItem.imageDataUrl && !existing.imageDataUrl) existing.imageDataUrl = rawItem.imageDataUrl;
@@ -8772,6 +9129,25 @@ function commitManualItem(fd) {
   render();
 }
 
+function attachDuplicateHintsToDraft(draft) {
+  const cands = findDuplicateItemCandidates(draft, appState.items, { minScore: 48, limit: 4 });
+  draft.duplicateCandidates = cands.map(c => ({
+    itemId: c.item.id,
+    score: c.score,
+    reasons: c.reasons,
+  }));
+  if (!draft.forceCreateNew && !draft.linkedExistingItemId && cands[0] && cands[0].score >= 72) {
+    draft.linkedExistingItemId = cands[0].item.id;
+    draft.autoMatchedDuplicate = true;
+    draft.autoMatchScore = cands[0].score;
+  } else {
+    draft.linkedExistingItemId = draft.linkedExistingItemId || '';
+    draft.autoMatchedDuplicate = false;
+    draft.autoMatchScore = cands[0]?.score || 0;
+  }
+  return draft;
+}
+
 async function handleIncomingFiles(fileList) {
   const allFiles = Array.from(fileList || []).filter(Boolean);
   const notionFiles = allFiles.filter(f => /\.(zip|csv|tsv)$/i.test(f.name) || f.type === 'application/zip' || f.type === 'text/csv');
@@ -8817,9 +9193,10 @@ async function handleIncomingFiles(fileList) {
       const detectedItems = Array.isArray(res?.items) && res.items.length > 0 ? res.items : [];
       const groupId = uid('grp');
       const sourceLookUrl = res?.sourceImageDataUrl || '';
+      let autoReusedInGroup = 0;
       for (let i = 0; i < detectedItems.length; i++) {
         const rec = detectedItems[i];
-        newDrafts.push({
+        const draft = attachDuplicateHintsToDraft({
           draftId: uid('draft'),
           fileName: file.name,
           sourceGroupId: groupId,
@@ -8831,11 +9208,16 @@ async function handleIncomingFiles(fileList) {
           brand: '',
           price: '',
         });
+        if (draft.linkedExistingItemId) autoReusedInGroup++;
+        newDrafts.push(draft);
       }
       if (detectedItems.length > 1) {
         const cats = detectedItems.map(it => it.subCategory || it.category).join('、');
         const sec = res.elapsedMs ? ` · ${(res.elapsedMs / 1000).toFixed(1)}s` : '';
-        multiSummaries.push(`已拆出 ${detectedItems.length} 件单品（${cats}）${sec}`);
+        const reuseHint = autoReusedInGroup > 0 ? `，其中 ${autoReusedInGroup} 件自动匹配衣橱已有单品` : '';
+        multiSummaries.push(`已拆出 ${detectedItems.length} 件单品（${cats}）${reuseHint}${sec}`);
+      } else if (autoReusedInGroup > 0) {
+        multiSummaries.push('检测到衣橱中已有相似单品，已默认设为「复用已有，不重复新建」');
       }
     }
   }
@@ -8864,7 +9246,7 @@ async function handleSamplePresetRecognize(presetKey) {
     const sourceLookUrl = res?.sourceImageDataUrl || '';
     for (let i = 0; i < (res.items || []).length; i++) {
       const rec = res.items[i];
-      appState.uploadModal.drafts.push({
+      appState.uploadModal.drafts.push(attachDuplicateHintsToDraft({
         draftId: uid('draft'),
         fileName: sample.fileName,
         sourceGroupId: groupId,
@@ -8875,7 +9257,7 @@ async function handleSamplePresetRecognize(presetKey) {
         ...rec,
         brand: 'Atelier Sample',
         price: '',
-      });
+      }));
     }
   }
   appState.uploadModal.analyzing = false;
@@ -8886,100 +9268,47 @@ function commitUploadDrafts() {
   const drafts = appState.uploadModal.drafts;
   if (!drafts.length) return;
   const now = touchNow();
-  let addedCount = 0;
-  const groupCommitted = new Map();
 
-  for (const d of drafts) {
-    const newItem = {
-      id: uid('item'),
-      name: (d.name || '未命名单品').trim(),
-      category: d.category,
-      subCategory: d.subCategory || d.category,
-      seasons: d.seasons?.length ? [...d.seasons] : ['春', '秋'],
-      color: { ...d.color },
-      secondaryHex: d.secondaryHex || '',
-      pattern: d.pattern || '纯色',
-      fabric: d.fabric || '混纺面料',
-      warmth: Number(d.warmth) || 2,
-      silhouette: d.silhouette || 'regular',
-      style: d.style || '极简通勤',
-      occasions: d.occasions || ['日常通勤', '周末漫步'],
-      brand: (d.brand || '').trim(),
-      price: d.price ? Number(d.price) : 0,
-      wearCount: 0,
-      lastWorn: '',
-      artSpec: d.artSpec || null,
-      imageDataUrl: d.imageDataUrl || '',
-      cutoutDataUrl: d.cutoutDataUrl || '',
-      useCutout: Boolean(d.useCutout),
-      notes: `自动识别入库（${d.engineLabel}，置信度 ${d.confidence}%）`,
-      createdAt: now,
-      updatedAt: now,
-    };
-    appState.items.unshift(newItem);
-    addedCount++;
+  const { createdItems, reusedItems, createdOutfits } = resolveUploadDraftsCommit(drafts, appState.items, {
+    saveAsOutfit: Boolean(appState.uploadModal.saveAsOutfit),
+    nowIso: now,
+    makeItemId: () => uid('item'),
+    makeOutfitId: () => uid('outfit'),
+    seasonsOrder: SEASONS,
+    autoDedupeWithinBatch: true,
+  });
 
-    if (d.sourceGroupId) {
-      if (!groupCommitted.has(d.sourceGroupId)) {
-        groupCommitted.set(d.sourceGroupId, {
-          outfitName: d.sourceOutfitName || '',
-          sourceImageDataUrl: d.sourceImageDataUrl || '',
-          items: [],
-        });
-      }
-      const grpEntry = groupCommitted.get(d.sourceGroupId);
-      if (!grpEntry.sourceImageDataUrl && d.sourceImageDataUrl) {
-        grpEntry.sourceImageDataUrl = d.sourceImageDataUrl;
-      }
-      grpEntry.items.push(newItem);
-    }
+  if (createdItems.length > 0) {
+    appState.items.unshift(...createdItems);
+  }
+  if (createdOutfits.length > 0) {
+    appState.outfits.unshift(...createdOutfits);
   }
 
-  let createdOutfits = 0;
-  if (appState.uploadModal.saveAsOutfit) {
-    for (const grp of groupCommitted.values()) {
-      if (grp.items.length < 2) continue;
-      const seasonCounts = {};
-      for (const it of grp.items) {
-        for (const s of (it.seasons || [])) seasonCounts[s] = (seasonCounts[s] || 0) + 1;
-      }
-      const sharedSeasons = SEASONS.filter(s => (seasonCounts[s] || 0) >= Math.ceil(grp.items.length * 0.5));
-      const avgWarmth = grp.items.reduce((acc, it) => acc + (it.warmth || 2), 0) / grp.items.length;
-      const tempRange = avgWarmth >= 3.5 ? [4, 14] : (avgWarmth <= 1.6 ? [22, 32] : [14, 24]);
-      const primaryStyle = grp.items[0]?.style || '日常休闲';
-      const primaryOcc = grp.items[0]?.occasions?.[0] || '日常通勤';
-      const fallbackName = grp.items.slice(0, 2).map(it => it.subCategory || it.name).join(' × ') + '穿搭';
-      const newOutfitId = uid('outfit');
-      appState.outfits.unshift({
-        id: newOutfitId,
-        name: grp.outfitName || fallbackName,
-        itemIds: grp.items.map(it => it.id),
-        seasons: sharedSeasons.length ? sharedSeasons : ['春', '秋'],
-        occasion: primaryOcc,
-        style: primaryStyle,
-        tempRange,
-        rating: 5,
-        wearCount: 0,
-        lastWorn: '',
-        imageDataUrl: grp.sourceImageDataUrl || '',
-        aiGeneratedLook: false,
-        notes: grp.sourceImageDataUrl ? '由全身穿搭照自动拆出单品并关联超清 Look 原图' : '由全身穿搭照自动拆出并关联建档',
-        createdAt: now,
-        updatedAt: now,
-      });
-      createdOutfits++;
-    }
-  }
+  const addedCount = createdItems.length;
+  const reusedCount = reusedItems.length;
+  const outfitCount = createdOutfits.length;
 
   appState.uploadModal.drafts = [];
   appState.uploadModal.open = false;
-  appState.activeTab = createdOutfits > 0 ? 'outfits' : 'items';
+  appState.activeTab = outfitCount > 0 ? 'outfits' : 'items';
   persistState();
-  showToast(
-    createdOutfits > 0
-      ? `已入库 ${addedCount} 件单品，并关联创建 ${createdOutfits} 套搭配（含 Look 效果图）`
-      : `已成功识别并入库 ${addedCount} 件新单品`
-  );
+
+  let msg = '';
+  if (reusedCount > 0 && addedCount > 0) {
+    msg = outfitCount > 0
+      ? `已新建 ${addedCount} 件、复用 ${reusedCount} 件已有单品，并关联创建 ${outfitCount} 套 Look 搭配`
+      : `已新建 ${addedCount} 件、复用 ${reusedCount} 件已有单品（未重复建档）`;
+  } else if (reusedCount > 0 && addedCount === 0) {
+    msg = outfitCount > 0
+      ? `已复用全部 ${reusedCount} 件已有单品（未重复建档），并关联创建 ${outfitCount} 套 Look 搭配`
+      : `已全部匹配衣橱已有单品（${reusedCount} 件），未重复新建`;
+  } else {
+    msg = outfitCount > 0
+      ? `已入库 ${addedCount} 件单品，并关联创建 ${outfitCount} 套搭配（含 Look 效果图）`
+      : `已成功识别并入库 ${addedCount} 件新单品`;
+  }
+  showToast(msg);
   render();
 }
 
@@ -10659,7 +10988,12 @@ function renderUploadModal() {
             ${u.drafts.length > 0 ? (() => {
               const groupCounts = {};
               const groupLookThumbs = {};
+              let reusedDraftCount = 0;
+              let newDraftCount = 0;
               for (const dr of u.drafts) {
+                const hasValidLink = Boolean(dr.linkedExistingItemId && getItemById(dr.linkedExistingItemId));
+                if (hasValidLink) reusedDraftCount++;
+                else newDraftCount++;
                 if (dr.sourceGroupId) {
                   groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
                   if (dr.sourceImageDataUrl && !groupLookThumbs[dr.sourceGroupId]) {
@@ -10670,14 +11004,38 @@ function renderUploadModal() {
               const multiGroupIds = Object.entries(groupCounts).filter(([, c]) => c >= 2).map(([gid]) => gid);
               const multiOutfitGroupCount = multiGroupIds.length;
               const previewLookUrl = multiGroupIds.map(gid => groupLookThumbs[gid]).find(Boolean) || '';
+              const commitBtnText = (() => {
+                if (reusedDraftCount > 0 && newDraftCount > 0) {
+                  return `确认：新建 ${newDraftCount} 件 · 复用 ${reusedDraftCount} 件${multiOutfitGroupCount > 0 && u.saveAsOutfit ? ' · 关联 Look' : ''}`;
+                }
+                if (reusedDraftCount > 0 && newDraftCount === 0) {
+                  return multiOutfitGroupCount > 0 && u.saveAsOutfit
+                    ? `复用 ${reusedDraftCount} 件已有单品并保存 Look`
+                    : `确认复用 ${reusedDraftCount} 件已有单品`;
+                }
+                return `确认全部入库 (${newDraftCount} 件)`;
+              })();
+
               return `
               <div class="space-y-3 pt-2 border-t border-[var(--border)]">
-                <div class="flex items-center justify-between">
-                  <h3 class="text-sm font-semibold text-[var(--foreground)]">识别结果核对（${u.drafts.length} 件待入库）</h3>
-                  <button type="button" class="text-xs text-[var(--muted-foreground)] hover:underline" data-action="clear-drafts">清空列表</button>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="space-y-0.5">
+                    <h3 class="text-sm font-semibold text-[var(--foreground)]">识别结果核对（共 ${u.drafts.length} 件${reusedDraftCount > 0 ? ` · 新建 ${newDraftCount} / 复用已有 ${reusedDraftCount}` : ''}）</h3>
+                    ${appState.items.length > 0 ? `<p class="text-[11px] text-[var(--muted-foreground)]">已开启智能去重：若识别到衣橱中已有同款，默认直接复用不重复建档，并自动把新 Look 关联到该单品</p>` : ''}
+                  </div>
+                  <button type="button" class="text-xs text-[var(--muted-foreground)] hover:underline shrink-0" data-action="clear-drafts">清空列表</button>
                 </div>
-                ${u.drafts.map((d, idx) => `
-                  <div class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                ${u.drafts.map((d, idx) => {
+                  const linkedItem = d.linkedExistingItemId ? getItemById(d.linkedExistingItemId) : null;
+                  const sameCatPool = appState.items.filter(it => it.category === d.category);
+                  const cands = (d.duplicateCandidates || [])
+                    .map(c => ({ ...c, item: getItemById(c.itemId) }))
+                    .filter(c => Boolean(c.item));
+                  const linkedCand = linkedItem ? cands.find(c => c.item.id === linkedItem.id) : null;
+                  const otherExisting = sameCatPool.filter(it => !cands.some(c => c.item.id === it.id));
+
+                  return `
+                  <div class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border ${linkedItem ? 'border-[var(--success)]' : 'border-[var(--border)]'} grid grid-cols-1 sm:grid-cols-12 gap-3.5">
                     <div class="sm:col-span-4 space-y-2">
                       <div class="relative aspect-[4/5] studio-frame rounded-xl overflow-hidden flex items-center justify-center p-2">
                         <img src="${uiEsc(d.imageDataUrl)}" alt="${uiEsc(d.name)}" class="max-h-full max-w-full object-contain rounded-lg" />
@@ -10685,61 +11043,113 @@ function renderUploadModal() {
                         ${d.sourceGroupSize > 1 ? `<span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)]">同图拆出 ${d.sourceIndex}/${d.sourceGroupSize}</span>` : ''}
                       </div>
                       <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
-                        ${d.croppedFromOutfit ? '单品裁切（超清原像素）' : '超清原图展示'}
+                        ${linkedItem ? '将复用右侧已有单品，不新建副本' : (d.croppedFromOutfit ? '单品裁切（超清原像素）' : '超清原图展示')}
                       </div>
                     </div>
 
                     <div class="sm:col-span-8 space-y-2.5">
                       <div class="flex items-center justify-between gap-2">
-                        <div class="flex items-center gap-2 text-xs">
-                          <span class="w-4 h-4 rounded-full border border-[var(--border)]" style="background:${uiEsc(d.color?.hex)}"></span>
-                          <span class="font-medium text-[var(--foreground)]">${uiEsc(d.color?.name)} (${uiEsc(d.color?.family)})</span>
-                          <span class="text-[var(--muted-foreground)]">· ${uiEsc(d.pattern)}</span>
+                        <div class="flex items-center gap-2 text-xs min-w-0">
+                          <span class="w-4 h-4 rounded-full border border-[var(--border)] shrink-0" style="background:${uiEsc(d.color?.hex)}"></span>
+                          <span class="font-medium text-[var(--foreground)] truncate">${uiEsc(d.color?.name)} (${uiEsc(d.color?.family)})</span>
+                          <span class="text-[var(--muted-foreground)] shrink-0">· ${uiEsc(d.pattern)}</span>
                         </div>
-                        <button type="button" class="text-xs text-[var(--error)] hover:underline" data-action="remove-draft" data-idx="${idx}">移除</button>
+                        <button type="button" class="text-xs text-[var(--error)] hover:underline shrink-0" data-action="remove-draft" data-idx="${idx}">移除</button>
                       </div>
 
-                      <div class="flex flex-wrap gap-1">
-                        ${(d.reasons || []).slice(0, 4).map(rs => `<span class="px-2 py-0.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">${uiEsc(rs)}</span>`).join('')}
-                      </div>
-
-                      <input type="text" value="${uiEsc(d.name)}" class="field-input text-xs font-medium" data-action="draft-name" data-idx="${idx}" placeholder="单品名称" />
-
-                      <div class="space-y-1">
-                        <span class="text-xs text-[var(--muted-foreground)]">Top 3 候选分类（一键修正）：</span>
-                        <div class="flex flex-wrap gap-1.5">
-                          ${(d.topCandidates || []).map(cand => `
-                            <button type="button" class="chip-btn ${d.category === cand.category ? 'is-active' : ''}" data-action="draft-cat" data-idx="${idx}" data-val="${uiEsc(cand.category)}">
-                              ${uiEsc(cand.category)} ${Math.round(cand.score * 100)}%
-                            </button>
-                          `).join('')}
+                      ${linkedItem ? `
+                        <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--success)] space-y-2">
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="inline-flex items-center gap-1 text-xs font-semibold text-[var(--success)]">
+                              ${ICONS.link}
+                              <span>已复用衣橱已有单品 · 不再重复新建${linkedCand ? `（相似度 ${linkedCand.score}%）` : ''}</span>
+                            </span>
+                            <button type="button" class="text-[11px] text-[var(--link)] hover:underline shrink-0" data-action="draft-unlink-existing" data-idx="${idx}">改回新建单品</button>
+                          </div>
+                          <div class="flex items-center gap-2.5">
+                            <img src="${uiEsc(getItemVisualSrc(linkedItem))}" alt="${uiEsc(linkedItem.name)}" class="w-12 h-14 rounded-lg object-contain studio-frame p-1 shrink-0" />
+                            <div class="min-w-0 flex-1 space-y-0.5">
+                              <div class="text-xs font-semibold text-[var(--foreground)] truncate">${uiEsc(linkedItem.name)}</div>
+                              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${uiEsc(linkedItem.category)} · ${uiEsc(linkedItem.color?.name || '')} · ${(linkedItem.seasons || []).join('/')} · 已穿 ${linkedItem.wearCount || 0} 次</div>
+                              <div class="text-[11px] text-[var(--success)]">新 Look 将直接关联到此单品</div>
+                            </div>
+                          </div>
+                          ${sameCatPool.length > 1 ? `
+                            <select class="field-input !py-1 text-xs" data-action="draft-link-existing" data-idx="${idx}">
+                              <option value="">切换为：新建独立单品</option>
+                              ${cands.length ? `<optgroup label="高相似度推荐">${cands.map(c => `<option value="${uiEsc(c.item.id)}" ${linkedItem.id === c.item.id ? 'selected' : ''}>复用：${uiEsc(c.item.name)}（${c.score}%）</option>`).join('')}</optgroup>` : ''}
+                              ${otherExisting.length ? `<optgroup label="衣橱中其他${uiEsc(d.category)}">${otherExisting.map(it => `<option value="${uiEsc(it.id)}" ${linkedItem.id === it.id ? 'selected' : ''}>复用：${uiEsc(it.name)}</option>`).join('')}</optgroup>` : ''}
+                            </select>
+                          ` : ''}
                         </div>
-                      </div>
+                      ` : `
+                        ${sameCatPool.length > 0 ? `
+                          <div class="p-2 rounded-xl bg-[var(--card)] border border-[var(--border)] space-y-1.5">
+                            <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[var(--muted-foreground)]">
+                              <span>若衣橱已有这件，可直接关联复用（不再重复新建）：</span>
+                            </div>
+                            ${cands.length > 0 ? `
+                              <div class="flex flex-wrap gap-1.5">
+                                ${cands.slice(0, 2).map(c => `
+                                  <button type="button" class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] bg-[var(--content,var(--background))] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]" data-action="draft-pick-existing" data-idx="${idx}" data-item-id="${uiEsc(c.item.id)}">
+                                    ${ICONS.link}
+                                    <span class="truncate max-w-[160px]">复用「${uiEsc(c.item.name)}」</span>
+                                    <span class="text-[var(--muted-foreground)] tabular-nums">${c.score}%</span>
+                                  </button>
+                                `).join('')}
+                              </div>
+                            ` : ''}
+                            <select class="field-input !py-1 text-xs" data-action="draft-link-existing" data-idx="${idx}">
+                              <option value="" selected>作为新单品入库（或点此选择已有单品复用…）</option>
+                              ${cands.length ? `<optgroup label="疑似同款">${cands.map(c => `<option value="${uiEsc(c.item.id)}">复用：${uiEsc(c.item.name)}（相似度 ${c.score}%）</option>`).join('')}</optgroup>` : ''}
+                              ${otherExisting.length ? `<optgroup label="衣橱中全部${uiEsc(d.category)}">${otherExisting.map(it => `<option value="${uiEsc(it.id)}">复用：${uiEsc(it.name)}</option>`).join('')}</optgroup>` : ''}
+                            </select>
+                          </div>
+                        ` : ''}
 
-                      <div class="grid grid-cols-2 gap-2">
-                        <select class="field-input text-xs" data-action="draft-cat-select" data-idx="${idx}">
-                          ${CATEGORIES.map(c => `<option value="${uiEsc(c)}" ${d.category === c ? 'selected' : ''}>分类：${uiEsc(c)}</option>`).join('')}
-                        </select>
-                        <select class="field-input text-xs" data-action="draft-style" data-idx="${idx}">
-                          ${STYLES.map(s => `<option value="${uiEsc(s)}" ${d.style === s ? 'selected' : ''}>风格：${uiEsc(s)}</option>`).join('')}
-                        </select>
-                      </div>
-
-                      <div class="flex items-center justify-between gap-2">
-                        <div class="flex items-center gap-1 flex-1">
-                          <span class="text-xs text-[var(--muted-foreground)] mr-1">季节</span>
-                          ${SEASONS.map(s => `
-                            <button type="button" class="px-2 py-1 rounded text-xs border ${(d.seasons || []).includes(s) ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold' : 'bg-[var(--card)] border-[var(--border)] text-[var(--muted-foreground)]'}" data-action="draft-season" data-idx="${idx}" data-val="${s}">${s}</button>
-                          `).join('')}
+                        <div class="flex flex-wrap gap-1">
+                          ${(d.reasons || []).slice(0, 4).map(rs => `<span class="px-2 py-0.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">${uiEsc(rs)}</span>`).join('')}
                         </div>
-                        <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">
-                          <span>保暖</span>
-                          <input type="number" min="1" max="5" value="${d.warmth}" class="field-input !w-14 !py-1 text-xs" data-action="draft-warmth" data-idx="${idx}" />
-                        </label>
-                      </div>
+
+                        <input type="text" value="${uiEsc(d.name)}" class="field-input text-xs font-medium" data-action="draft-name" data-idx="${idx}" placeholder="单品名称" />
+
+                        <div class="space-y-1">
+                          <span class="text-xs text-[var(--muted-foreground)]">Top 3 候选分类（一键修正）：</span>
+                          <div class="flex flex-wrap gap-1.5">
+                            ${(d.topCandidates || []).map(cand => `
+                              <button type="button" class="chip-btn ${d.category === cand.category ? 'is-active' : ''}" data-action="draft-cat" data-idx="${idx}" data-val="${uiEsc(cand.category)}">
+                                ${uiEsc(cand.category)} ${Math.round(cand.score * 100)}%
+                              </button>
+                            `).join('')}
+                          </div>
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-2">
+                          <select class="field-input text-xs" data-action="draft-cat-select" data-idx="${idx}">
+                            ${CATEGORIES.map(c => `<option value="${uiEsc(c)}" ${d.category === c ? 'selected' : ''}>分类：${uiEsc(c)}</option>`).join('')}
+                          </select>
+                          <select class="field-input text-xs" data-action="draft-style" data-idx="${idx}">
+                            ${STYLES.map(s => `<option value="${uiEsc(s)}" ${d.style === s ? 'selected' : ''}>风格：${uiEsc(s)}</option>`).join('')}
+                          </select>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-2">
+                          <div class="flex items-center gap-1 flex-1">
+                            <span class="text-xs text-[var(--muted-foreground)] mr-1">季节</span>
+                            ${SEASONS.map(s => `
+                              <button type="button" class="px-2 py-1 rounded text-xs border ${(d.seasons || []).includes(s) ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold' : 'bg-[var(--card)] border-[var(--border)] text-[var(--muted-foreground)]'}" data-action="draft-season" data-idx="${idx}" data-val="${s}">${s}</button>
+                            `).join('')}
+                          </div>
+                          <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">
+                            <span>保暖</span>
+                            <input type="number" min="1" max="5" value="${d.warmth}" class="field-input !w-14 !py-1 text-xs" data-action="draft-warmth" data-idx="${idx}" />
+                          </label>
+                        </div>
+                      `}
                     </div>
                   </div>
-                `).join('')}
+                  `;
+                }).join('')}
 
                 ${multiOutfitGroupCount > 0 ? `
                   <label class="flex items-center gap-3 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
@@ -10747,14 +11157,14 @@ function renderUploadModal() {
                     ${previewLookUrl ? `<img src="${uiEsc(previewLookUrl)}" alt="搭配 Look 原图" class="w-10 h-12 rounded-lg object-cover border border-[var(--border)] shrink-0" />` : ''}
                     <div class="min-w-0">
                       <div class="font-medium">同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</div>
-                      <div class="text-[11px] text-[var(--muted-foreground)] mt-0.5">${previewLookUrl ? '自动关联上传原图作为搭配 Look 效果图（最高 4K 超清）' : '自动关联拆出的单品建档'}</div>
+                      <div class="text-[11px] text-[var(--muted-foreground)] mt-0.5">${reusedDraftCount > 0 ? `已复用的 ${reusedDraftCount} 件已有单品也会一并关联进该 Look 搭配，不重复建档` : (previewLookUrl ? '自动关联上传原图作为搭配 Look 效果图（最高 4K 超清）' : '自动关联拆出的单品建档')}</div>
                     </div>
                   </label>
                 ` : ''}
 
                 <div class="flex items-center justify-end gap-2 pt-2">
                   <button type="button" class="btn-secondary" data-action="close-upload">稍后再说</button>
-                  <button type="button" class="btn-primary px-5 py-2.5" data-action="commit-drafts">确认全部入库 (${u.drafts.length} 件)</button>
+                  <button type="button" class="btn-primary px-5 py-2.5" data-action="commit-drafts">${uiEsc(commitBtnText)}</button>
                 </div>
               </div>
               `;
@@ -12408,7 +12818,31 @@ function bindEvents() {
     }
     if (action === 'draft-cat') {
       const d = appState.uploadModal.drafts[Number(btn.dataset.idx)];
-      if (d) { d.category = btn.dataset.val; render(); }
+      if (d) {
+        d.category = btn.dataset.val;
+        d.linkedExistingItemId = '';
+        attachDuplicateHintsToDraft(d);
+        render();
+      }
+      return;
+    }
+    if (action === 'draft-unlink-existing') {
+      const d = appState.uploadModal.drafts[Number(btn.dataset.idx)];
+      if (d) {
+        d.linkedExistingItemId = '';
+        d.forceCreateNew = true;
+        render();
+      }
+      return;
+    }
+    if (action === 'draft-pick-existing') {
+      const d = appState.uploadModal.drafts[Number(btn.dataset.idx)];
+      const itemId = btn.dataset.itemId || '';
+      if (d && itemId) {
+        d.linkedExistingItemId = itemId;
+        d.forceCreateNew = false;
+        render();
+      }
       return;
     }
     if (action === 'draft-season') {
@@ -12759,7 +13193,19 @@ function bindEvents() {
       render();
     } else if (action === 'draft-cat-select') {
       const d = appState.uploadModal.drafts[Number(t.dataset.idx)];
-      if (d) { d.category = t.value; render(); }
+      if (d) {
+        d.category = t.value;
+        d.linkedExistingItemId = '';
+        attachDuplicateHintsToDraft(d);
+        render();
+      }
+    } else if (action === 'draft-link-existing') {
+      const d = appState.uploadModal.drafts[Number(t.dataset.idx)];
+      if (d) {
+        d.linkedExistingItemId = t.value || '';
+        d.forceCreateNew = !t.value;
+        render();
+      }
     } else if (action === 'draft-style') {
       const d = appState.uploadModal.drafts[Number(t.dataset.idx)];
       if (d) { d.style = t.value; }
