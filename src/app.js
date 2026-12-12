@@ -1011,56 +1011,66 @@ async function handleGenerateThreeAiLooks() {
     return;
   }
 
+  const isParallelFriendly = effectiveImg.provider === 'hunyuan_v35' || effectiveImg.provider === 'openai_image';
   const engineName = effectiveImg.provider === 'hunyuan_v35' ? '腾讯混元' : (effectiveImg.provider === 'openai_image' ? effectiveImg.model : 'Gemini');
   appState.ai.batchLookBusy = true;
   appState.ai.batchLookDone = 0;
   appState.ai.batchLookTotal = targets.length;
   targets.forEach((rec) => { rec.lookError = ''; });
   render();
-  showToast(`开始调用 ${engineName} 依次生成 ${targets.length} 套 Look 效果图…`);
+  showToast(
+    isParallelFriendly
+      ? `开始调用 ${engineName} 并行同时生成 ${targets.length} 套 Look 效果图…`
+      : `开始调用 ${engineName} 依次生成 ${targets.length} 套 Look 效果图…`
+  );
 
   let okCount = 0;
   let lastErr = '';
   let stoppedForZeroQuota = false;
   const lookOpts = { ...DEFAULT_LOOK_OPTIONS, ...(appState.ai.lookOpts || {}) };
 
-  try {
-    for (let i = 0; i < targets.length; i++) {
-      const rec = targets[i];
-      appState.ai.generatingRecIdx[i] = true;
-      render();
+  const runSingleTarget = async (rec, i) => {
+    appState.ai.generatingRecIdx[i] = true;
+    render();
+    try {
+      let res;
       try {
-        let res;
-        try {
+        res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts, appState.imageApiConfig);
+      } catch (firstErr) {
+        if (firstErr?.isRateLimit && !firstErr?.isZeroQuota) {
+          await new Promise(r => setTimeout(r, 3000));
           res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts, appState.imageApiConfig);
-        } catch (firstErr) {
-          if (firstErr?.isRateLimit && !firstErr?.isZeroQuota) {
-            await new Promise(r => setTimeout(r, 3500));
-            res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts, appState.imageApiConfig);
-          } else {
-            throw firstErr;
-          }
+        } else {
+          throw firstErr;
         }
-        rec.imageDataUrl = res.dataUrl;
-        rec.aiGeneratedLook = true;
-        rec.lookModel = res.model;
-        okCount++;
-      } catch (err) {
-        rec.lookError = err?.message || '生成失败';
-        lastErr = rec.lookError;
-        if (err?.isZeroQuota) {
-          stoppedForZeroQuota = true;
-          delete appState.ai.generatingRecIdx[i];
-          break;
-        }
-      } finally {
-        delete appState.ai.generatingRecIdx[i];
-        appState.ai.batchLookDone++;
-        render();
       }
-      // Small spacing between consecutive image generations to avoid RPM burst 429
-      if (i < targets.length - 1) {
-        await new Promise(r => setTimeout(r, 1200));
+      rec.imageDataUrl = res.dataUrl;
+      rec.aiGeneratedLook = true;
+      rec.lookModel = res.model;
+      okCount++;
+    } catch (err) {
+      rec.lookError = err?.message || '生成失败';
+      lastErr = rec.lookError;
+      if (err?.isZeroQuota) {
+        stoppedForZeroQuota = true;
+      }
+    } finally {
+      delete appState.ai.generatingRecIdx[i];
+      appState.ai.batchLookDone++;
+      render();
+    }
+  };
+
+  try {
+    if (isParallelFriendly) {
+      await Promise.all(targets.map((rec, i) => runSingleTarget(rec, i)));
+    } else {
+      for (let i = 0; i < targets.length; i++) {
+        await runSingleTarget(targets[i], i);
+        if (stoppedForZeroQuota) break;
+        if (i < targets.length - 1) {
+          await new Promise(r => setTimeout(r, 1200));
+        }
       }
     }
 

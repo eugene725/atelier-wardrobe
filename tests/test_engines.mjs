@@ -1002,7 +1002,10 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
     const contentParts = capturedBody.messages[0].content;
     assert.equal(contentParts[0].type, 'text');
     assert.equal(contentParts.filter(p => p.type === 'image_url').length, 2, 'Should pass garment reference photos as image_url parts');
-    assert.equal(capturedGetUrl, fakeCosUrl, 'Should download temporary COS image URL to Data URL');
+    assert.ok(
+      capturedGetUrl.includes('/proxy-image?url=') && capturedGetUrl.includes(encodeURIComponent(fakeCosUrl)),
+      'Should download temporary COS image URL via Worker /proxy-image to bypass browser CORS'
+    );
   } finally {
     globalThis.fetch = origFetch;
   }

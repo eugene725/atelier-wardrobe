@@ -1279,7 +1279,8 @@ export const DEFAULT_IMAGE_API_CONFIG = {
 };
 
 export const IMAGE_RESOLUTION_PRESETS = [
-  { id: '1.5k', label: '1.5K 极速（1200×1600 · 约 ¥0.15/张）', size: '1200x1600' },
+  { id: '1k', label: '1K 极速（896×1152 · 最快 · 约 ¥0.15/张）', size: '896x1152' },
+  { id: '1.5k', label: '1.5K 均衡（1200×1600 · 较快 · 约 ¥0.15/张）', size: '1200x1600' },
   { id: '2k', label: '2K 高清（1536×2048 · 推荐 · 约 ¥0.15/张）', size: '1536x2048' },
   { id: '4k', label: '4K 超清（3072×4096 · 约 ¥0.20/张）', size: '3072x4096' },
 ];
@@ -1446,19 +1447,19 @@ async function generateWithHunyuanTokenHub(outfit, items, imgCfg, lookOptions = 
   }
   const model = String(imgCfg?.model || 'hy-image-v3.5-preview').trim() || 'hy-image-v3.5-preview';
   const isV3 = /^hy-image-v3$/i.test(model);
-  const url = normalizeHunyuanImageUrl(imgCfg?.baseUrl, model);
-  const resPreset = IMAGE_RESOLUTION_PRESETS.find(p => p.id === (imgCfg?.resolution || '2k')) || IMAGE_RESOLUTION_PRESETS[1];
+  const directUrl = normalizeHunyuanImageUrl('', model);
+  const proxyUrl = imgCfg?.baseUrl ? normalizeHunyuanImageUrl(imgCfg.baseUrl, model) : '';
+  const resPreset = IMAGE_RESOLUTION_PRESETS.find(p => p.id === (imgCfg?.resolution || '2k')) || IMAGE_RESOLUTION_PRESETS[2];
   const prompt = buildHunyuanLookPrompt(outfit, items, lookOptions);
 
-  // Attach up to 6 real garment reference images (up to 3 for v3)
-  const refUrls = [];
+  // Attach up to 6 real garment reference images in parallel (640px cuts upload size ~65% while keeping color/cut faithful)
   const maxRefs = isV3 ? 3 : 6;
-  for (const it of (items || []).slice(0, maxRefs)) {
-    const rawUrl = it?.imageDataUrl || '';
-    if (!rawUrl.startsWith('data:image/')) continue;
-    const compact = await downscaleDataUrlForPrompt(rawUrl, 1024);
-    if (compact.startsWith('data:image/')) refUrls.push(compact);
-  }
+  const rawRefs = (items || [])
+    .slice(0, maxRefs)
+    .map(it => it?.imageDataUrl || '')
+    .filter(u => u.startsWith('data:image/'));
+  const refUrls = (await Promise.all(rawRefs.map(u => downscaleDataUrlForPrompt(u, 640))))
+    .filter(u => u && u.startsWith('data:image/'));
 
   let body;
   if (isV3) {
@@ -1477,28 +1478,40 @@ async function generateWithHunyuanTokenHub(outfit, items, imgCfg, lookOptions = 
     body = {
       model,
       size: resPreset.size,
-      resize_max_pixels: 1048576,
+      resize_max_pixels: 524288,
       messages: [{ role: 'user', content }],
     };
   }
 
+  const reqPayload = JSON.stringify(body);
+  const reqHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`,
+  };
+
+  // Fast lane: POST directly to Tencent TokenHub first (avoids overseas Cloudflare upload detour for multi-photo JSON);
+  // automatically fall back to Cloudflare Worker proxy if browser blocks direct POST via CORS/network error.
   let res;
   try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(body),
-    });
-  } catch (err) {
-    if (isLikelyCorsNetworkError(err)) {
-      throw new Error(
-        '浏览器跨域拦截（CORS）：无法直连腾讯云 TokenHub 接口。请在设置页「生图反代地址」填入轻量 Cloudflare Worker 转发地址（设置页下方提供 15 行现成代码）。'
-      );
+    res = await fetch(directUrl, { method: 'POST', headers: reqHeaders, body: reqPayload });
+  } catch (directErr) {
+    if (proxyUrl && proxyUrl !== directUrl) {
+      try {
+        res = await fetch(proxyUrl, { method: 'POST', headers: reqHeaders, body: reqPayload });
+      } catch (proxyErr) {
+        if (isLikelyCorsNetworkError(proxyErr)) {
+          throw new Error('浏览器跨域拦截（CORS）：直连与反代均受阻，请检查 Cloudflare Worker 地址是否可访问。');
+        }
+        throw new Error(`连接腾讯云 TokenHub 失败：${proxyErr?.message || '网络异常'}`);
+      }
+    } else {
+      if (isLikelyCorsNetworkError(directErr)) {
+        throw new Error(
+          '浏览器跨域拦截（CORS）：无法直连腾讯云 TokenHub 接口。请在设置页「生图反代地址」填入轻量 Cloudflare Worker 转发地址。'
+        );
+      }
+      throw new Error(`连接腾讯云 TokenHub 失败：${directErr?.message || '网络异常'}`);
     }
-    throw new Error(`连接腾讯云 TokenHub 失败：${err?.message || '网络异常'}`);
   }
 
   if (!res.ok) {
@@ -1539,7 +1552,7 @@ async function generateWithHunyuanTokenHub(outfit, items, imgCfg, lookOptions = 
     throw new Error('混元生图响应中未包含图片链接，请检查模型参数');
   }
 
-  const dataUrl = await downloadGeneratedImageToDataUrl(rawImageUrl, imgCfg?.baseUrl);
+  const dataUrl = await downloadGeneratedImageToDataUrl(rawImageUrl, imgCfg?.baseUrl || DEFAULT_IMAGE_API_CONFIG.baseUrl);
   return {
     ok: true,
     dataUrl,
