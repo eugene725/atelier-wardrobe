@@ -401,5 +401,48 @@ html, body {
   transform-origin: center center;
 }
 
+/* Long-press multi-select cards & floating batch action bar */
+.selectable-card {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.selectable-card img {
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+.selectable-card.is-selected {
+  border-color: var(--primary) !important;
+  box-shadow: 0 0 0 2px var(--primary), 0 12px 24px -16px rgba(0, 0, 0, 0.35);
+  transform: scale(0.985);
+}
+.select-check-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid color-mix(in srgb, var(--foreground) 35%, transparent);
+  background-color: color-mix(in srgb, var(--card) 86%, transparent);
+  color: transparent;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transition: all 140ms ease;
+}
+.select-check-badge.is-checked {
+  background-color: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+  transform: scale(1.06);
+}
+.selection-action-bar {
+  background-color: color-mix(in srgb, var(--card) 96%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 14px 34px -12px rgba(0, 0, 0, 0.36);
+}
+
 
 

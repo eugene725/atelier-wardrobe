@@ -29,6 +29,12 @@ import {
 import { encodeQrMatrix } from '../src/qrcode.js';
 import { parseNotionCsvAndTsv } from '../src/notion-importer.js';
 import { mergeWardrobeStates, buildPairingUrl, consumePairingHash, syncWithGitHub } from '../src/github-sync.js';
+import {
+  batchDeleteItems,
+  batchDeleteOutfits,
+  batchUpdateItemsMetadata,
+  batchUpdateOutfitsMetadata,
+} from '../src/batch-ops.js';
 
 function createCanvasBuffer(w, h, bgRgb) {
   const data = new Uint8ClampedArray(w * h * 4);
@@ -1090,5 +1096,57 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Cloudflare Worker CORS proxy health, COS allowlist, SSRF guard & TokenHub forward');
 }
 
-console.log('\nALL 26 TESTS PASSED!');
+// 27. Batch Multi-Select Delete (Tombstones + Orphan Outfit Cleanup) & Metadata Updates
+{
+  const ts = '2026-12-12T16:15:00.000Z';
+  const mockState = {
+    items: [
+      { id: 'i1', name: '藏青T恤', category: '上装', seasons: ['夏'], updatedAt: '2026-12-01T00:00:00.000Z' },
+      { id: 'i2', name: '牛仔裤', category: '下装', seasons: ['春', '秋'], updatedAt: '2026-12-01T00:00:00.000Z' },
+      { id: 'i3', name: '小白鞋', category: '鞋履', seasons: ['春', '夏', '秋'], updatedAt: '2026-12-01T00:00:00.000Z' },
+    ],
+    outfits: [
+      { id: 'o1', name: '单品全删变空套', itemIds: ['i1', 'i2'], seasons: ['春'], wearCount: 2, updatedAt: '2026-12-01T00:00:00.000Z' },
+      { id: 'o2', name: '保留一件的搭配', itemIds: ['i2', 'i3'], seasons: ['秋'], wearCount: 1, updatedAt: '2026-12-01T00:00:00.000Z' },
+    ],
+    deletedIds: {},
+    studioItemIds: ['i1', 'i3'],
+  };
+
+  // Batch update metadata
+  const updItems = batchUpdateItemsMetadata(mockState.items, ['i1', 'i2'], { seasons: ['春', '夏'], category: '外套' }, ts);
+  assert.equal(updItems.updatedCount, 2);
+  assert.deepEqual(updItems.items[0].seasons, ['春', '夏']);
+  assert.equal(updItems.items[0].category, '外套');
+  assert.equal(updItems.items[2].category, '鞋履', 'Unselected item must remain untouched');
+
+  const updOutfits = batchUpdateOutfitsMetadata(mockState.outfits, ['o2'], { seasons: ['春', '秋'], incrementWear: true }, ts);
+  assert.equal(updOutfits.updatedCount, 1);
+  assert.equal(updOutfits.outfits[1].wearCount, 2);
+  assert.deepEqual(updOutfits.outfits[1].seasons, ['春', '秋']);
+  assert.equal(updOutfits.outfits[0].wearCount, 2, 'Unselected outfit must remain untouched');
+
+  // Batch delete items -> cleans orphan outfit o1, updates o2, records tombstones for i1, i2, and o1
+  const delItems = batchDeleteItems(mockState, ['i1', 'i2'], ts);
+  assert.equal(delItems.removedItems, 2);
+  assert.equal(delItems.removedOrphanOutfits, 1);
+  assert.equal(delItems.updatedOutfits, 1);
+  assert.deepEqual(delItems.items.map(i => i.id), ['i3']);
+  assert.deepEqual(delItems.outfits.map(o => o.id), ['o2']);
+  assert.deepEqual(delItems.outfits[0].itemIds, ['i3']);
+  assert.deepEqual(delItems.studioItemIds, ['i3']);
+  assert.equal(delItems.deletedIds.i1, ts);
+  assert.equal(delItems.deletedIds.i2, ts);
+  assert.equal(delItems.deletedIds.o1, ts, 'Orphaned outfit must also get a tombstone for cloud sync');
+
+  // Batch delete outfits
+  const delOutfits = batchDeleteOutfits({ outfits: mockState.outfits, deletedIds: {} }, ['o1', 'o2'], ts);
+  assert.equal(delOutfits.removedOutfits, 2);
+  assert.equal(delOutfits.outfits.length, 0);
+  assert.equal(delOutfits.deletedIds.o1, ts);
+  assert.equal(delOutfits.deletedIds.o2, ts);
+  console.log('PASS: Batch multi-select delete, orphan cleanup, tombstones & metadata updates');
+}
+
+console.log('\nALL 27 TESTS PASSED!');
 

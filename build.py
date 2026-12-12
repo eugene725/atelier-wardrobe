@@ -23,6 +23,7 @@ JS_ORDER = [
     "qrcode.js",
     "github-sync.js",
     "notion-importer.js",
+    "batch-ops.js",
     "app.js",
 ]
 

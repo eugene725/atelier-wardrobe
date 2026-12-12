@@ -6,6 +6,7 @@ import { loadWardrobeState, saveWardrobeState, triggerBackupDownload, parseBacku
 import { renderQrToCanvas } from './qrcode.js';
 import { DEFAULT_SYNC_CONFIG, PUBLIC_APP_URL, buildPairingUrl, consumePairingHash, testGitHubConnection, fetchPrivateImageAsDataUrl, syncWithGitHub } from './github-sync.js';
 import { parseNotionCsvAndTsv, parseNotionZipFile } from './notion-importer.js';
+import { batchDeleteItems, batchDeleteOutfits, batchUpdateItemsMetadata, batchUpdateOutfitsMetadata } from './batch-ops.js';
 
 const STARTER_ITEM_ID_SET = new Set(STARTER_ITEMS.map(i => i.id));
 const STARTER_OUTFIT_ID_SET = new Set(STARTER_OUTFITS.map(o => o.id));
@@ -217,6 +218,13 @@ const appState = {
   syncState: { status: 'idle', message: '仅本地', detail: '' },
   activeTab: 'items', // items | outfits | studio | ai
   mobileFiltersOpen: false,
+  selection: {
+    mode: null, // null | 'items' | 'outfits'
+    ids: [],
+    confirmDelete: false,
+    editPanel: null, // null | 'season' | 'category'
+    draftSeasons: ['春', '秋'],
+  },
 
   itemFilters: {
     category: '全部',
@@ -1552,36 +1560,198 @@ function commitUploadDrafts() {
   render();
 }
 
+// ---------- Multi-Select Helpers ----------
+
+function isSelectionActive(kind) {
+  return appState.selection?.mode === kind;
+}
+
+function isCardSelected(kind, id) {
+  return appState.selection?.mode === kind && appState.selection.ids.includes(id);
+}
+
+function enterSelectionMode(kind, initialId = '') {
+  const prevSame = appState.selection.mode === kind;
+  const nextIds = prevSame ? [...appState.selection.ids] : [];
+  if (initialId && !nextIds.includes(initialId)) {
+    nextIds.push(initialId);
+  }
+  appState.selection = {
+    mode: kind,
+    ids: nextIds,
+    confirmDelete: false,
+    editPanel: null,
+    draftSeasons: appState.selection.draftSeasons?.length ? [...appState.selection.draftSeasons] : ['春', '秋'],
+  };
+  appState.selectedItemId = null;
+  appState.selectedOutfitId = null;
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(18);
+    }
+  } catch {
+    // ignore unsupported haptics
+  }
+  render();
+}
+
+function toggleCardSelection(kind, id) {
+  if (!id) return;
+  if (appState.selection.mode !== kind) {
+    enterSelectionMode(kind, id);
+    return;
+  }
+  const idx = appState.selection.ids.indexOf(id);
+  if (idx >= 0) appState.selection.ids.splice(idx, 1);
+  else appState.selection.ids.push(id);
+  appState.selection.confirmDelete = false;
+  render();
+}
+
+function exitSelectionMode() {
+  if (!appState.selection.mode) return;
+  appState.selection = {
+    mode: null,
+    ids: [],
+    confirmDelete: false,
+    editPanel: null,
+    draftSeasons: appState.selection.draftSeasons?.length ? [...appState.selection.draftSeasons] : ['春', '秋'],
+  };
+}
+
+function renderSelectionBar() {
+  const sel = appState.selection;
+  if (!sel || !sel.mode) return '';
+  if ((sel.mode === 'items' && appState.activeTab !== 'items') || (sel.mode === 'outfits' && appState.activeTab !== 'outfits')) {
+    return '';
+  }
+  const isItems = sel.mode === 'items';
+  const unit = isItems ? '件' : '套';
+  const visibleIds = (isItems ? getFilteredItems() : getFilteredOutfits()).map(x => x.id);
+  const validIds = sel.ids.filter(id => (isItems ? appState.items : appState.outfits).some(x => x.id === id));
+  const count = validIds.length;
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every(id => validIds.includes(id));
+
+  return `
+    <div id="selection-floating-bar" class="fixed bottom-3 inset-x-3 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 sm:w-full sm:max-w-xl z-50 selection-action-bar border border-[var(--border)] rounded-2xl p-3 space-y-2.5">
+      ${sel.editPanel === 'season' ? `
+        <div class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium text-[var(--foreground)]">批量设置适用季节（已选 ${count} ${unit}）</span>
+            <button type="button" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]" data-action="batch-close-panel">收起</button>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5">
+              ${SEASONS.map(s => `
+                <button type="button" class="chip-btn ${(sel.draftSeasons || []).includes(s) ? 'is-active' : ''}" data-action="batch-draft-season" data-val="${s}">${s}</button>
+              `).join('')}
+            </div>
+            <button type="button" class="btn-primary !py-1.5 !px-3 text-xs" data-action="batch-apply-season" ${count === 0 ? 'disabled' : ''}>应用季节</button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${isItems && sel.editPanel === 'category' ? `
+        <div class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium text-[var(--foreground)]">一键修改已选 ${count} 件单品的分类</span>
+            <button type="button" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]" data-action="batch-close-panel">收起</button>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            ${CATEGORIES.map(cat => `
+              <button type="button" class="chip-btn hover:border-[var(--primary)]" data-action="batch-apply-category" data-val="${uiEsc(cat)}" ${count === 0 ? 'disabled' : ''}>${uiEsc(cat)}</button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="flex items-center justify-between gap-2 text-xs">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="font-semibold text-[var(--foreground)] tabular-nums">已选 ${count} ${unit}</span>
+          <button type="button" class="text-[var(--link)] hover:underline font-medium shrink-0" data-action="batch-select-all">
+            ${allVisibleSelected ? '取消全选' : `全选当前 (${visibleIds.length})`}
+          </button>
+        </div>
+        <button type="button" class="px-2.5 py-1 rounded-lg bg-[var(--content,var(--background))] border border-[var(--border)] text-[var(--foreground)] font-medium shrink-0" data-action="exit-selection">
+          完成
+        </button>
+      </div>
+
+      ${sel.confirmDelete ? `
+        <div class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl border border-[var(--error)] bg-[var(--content,var(--background))] text-xs">
+          <span class="text-[var(--error)] font-medium">确认删除这 ${count} ${unit}${isItems ? '单品（同时清理空搭配）' : '搭配'}？</span>
+          <div class="flex items-center gap-1.5 ml-auto">
+            <button type="button" class="btn-secondary !py-1.5 !px-2.5 text-xs" data-action="batch-cancel-delete">取消</button>
+            <button type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--error)] text-white" data-action="batch-confirm-delete">确认删除 (${count})</button>
+          </div>
+        </div>
+      ` : `
+        <div class="flex flex-wrap items-center gap-1.5">
+          ${isItems ? `
+            <button type="button" class="btn-secondary flex-1 !py-2 !px-2.5 text-xs touch-target" data-action="batch-to-studio" ${count === 0 ? 'disabled' : ''}>
+              ${ICONS.grid}<span>去搭配台</span>
+            </button>
+            <button type="button" class="btn-secondary !py-2 !px-2.5 text-xs touch-target ${sel.editPanel === 'season' ? 'border-[var(--primary)] text-[var(--primary)]' : ''}" data-action="batch-open-season" ${count === 0 ? 'disabled' : ''}>
+              改季节
+            </button>
+            <button type="button" class="btn-secondary !py-2 !px-2.5 text-xs touch-target ${sel.editPanel === 'category' ? 'border-[var(--primary)] text-[var(--primary)]' : ''}" data-action="batch-open-category" ${count === 0 ? 'disabled' : ''}>
+              改分类
+            </button>
+          ` : `
+            <button type="button" class="btn-secondary flex-1 !py-2 !px-2.5 text-xs touch-target" data-action="batch-wear-outfits" ${count === 0 ? 'disabled' : ''}>
+              批量穿 +1
+            </button>
+            <button type="button" class="btn-secondary !py-2 !px-2.5 text-xs touch-target ${sel.editPanel === 'season' ? 'border-[var(--primary)] text-[var(--primary)]' : ''}" data-action="batch-open-season" ${count === 0 ? 'disabled' : ''}>
+              改季节
+            </button>
+          `}
+          <button type="button" class="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold border border-[var(--error)] text-[var(--error)] bg-[var(--card)] hover:bg-[var(--error)] hover:text-white transition-colors touch-target disabled:opacity-40" data-action="batch-ask-delete" ${count === 0 ? 'disabled' : ''}>
+            ${ICONS.trash}<span>删除${count > 0 ? ` (${count})` : ''}</span>
+          </button>
+        </div>
+      `}
+    </div>
+  `;
+}
+
 // ---------- View Renderers ----------
 
 function renderItemCard(item) {
   const linkedCount = getLinkedOutfitsForItem(item.id).length;
   const imgSrc = getItemVisualSrc(item);
   const cpw = item.price ? Math.round(item.price / Math.max(1, item.wearCount || 0)) : null;
+  const selecting = isSelectionActive('items');
+  const selected = isCardSelected('items', item.id);
 
   return `
-    <article class="garment-card rounded-xl overflow-hidden flex flex-col cursor-pointer group" data-action="open-item" data-id="${uiEsc(item.id)}">
+    <article class="garment-card selectable-card ${selected ? 'is-selected' : ''} rounded-xl overflow-hidden flex flex-col cursor-pointer group" data-longpress-kind="items" data-longpress-id="${uiEsc(item.id)}" data-action="${selecting ? 'toggle-select-card' : 'open-item'}" data-kind="items" data-id="${uiEsc(item.id)}">
       <div class="card-img-frame relative aspect-[4/5] studio-frame flex items-center justify-center p-2.5 sm:p-3 overflow-hidden">
-        <img src="${uiEsc(imgSrc)}" alt="${uiEsc(item.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.03]" loading="lazy" />
+        <img src="${uiEsc(imgSrc)}" alt="${uiEsc(item.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.03]" loading="lazy" draggable="false" />
         <div class="absolute top-2 left-2 flex items-center gap-1">
           <span class="card-badge-compact inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] backdrop-blur-sm">
             ${uiEsc(item.category)}
           </span>
         </div>
-        <div class="absolute top-2 right-2">
-          <span class="card-badge-compact inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border ${linkedCount > 0 ? 'pill-surface text-[var(--foreground)] border-[var(--border)]' : 'badge-soft-warning'} backdrop-blur-sm">
-            ${ICONS.link}
-            <span>${linkedCount > 0 ? `${linkedCount} 套` : '待搭'}</span>
-          </span>
-        </div>
-        <div class="card-hover-actions absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
-          <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-action="ai-from-item" data-id="${uiEsc(item.id)}">
-            AI 找搭子
-          </button>
-          <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium bg-[var(--primary)] text-[var(--primary-foreground)]" data-action="wear-item" data-id="${uiEsc(item.id)}">
-            +1 穿
-          </button>
-        </div>
+        ${selecting ? `
+          <div class="absolute top-2 right-2">
+            <span class="select-check-badge ${selected ? 'is-checked' : ''}" aria-hidden="true">${ICONS.check}</span>
+          </div>
+        ` : `
+          <div class="absolute top-2 right-2">
+            <span class="card-badge-compact inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border ${linkedCount > 0 ? 'pill-surface text-[var(--foreground)] border-[var(--border)]' : 'badge-soft-warning'} backdrop-blur-sm">
+              ${ICONS.link}
+              <span>${linkedCount > 0 ? `${linkedCount} 套` : '待搭'}</span>
+            </span>
+          </div>
+          <div class="card-hover-actions absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-action="ai-from-item" data-id="${uiEsc(item.id)}">
+              AI 找搭子
+            </button>
+            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium bg-[var(--primary)] text-[var(--primary-foreground)]" data-action="wear-item" data-id="${uiEsc(item.id)}">
+              +1 穿
+            </button>
+          </div>
+        `}
       </div>
       <div class="card-meta-pad p-2.5 sm:p-3 flex flex-col gap-1.5 flex-1">
         <div class="flex items-start justify-between gap-1.5">
@@ -1659,6 +1829,7 @@ function renderItemsView() {
   const f = appState.itemFilters;
   const totalCount = appState.items.length;
   const unlinkedCount = appState.items.filter(i => getLinkedOutfitsForItem(i.id).length === 0).length;
+  const selecting = isSelectionActive('items');
 
   return `
     <div class="space-y-4">
@@ -1672,6 +1843,11 @@ function renderItemsView() {
           </div>
           <div class="flex items-center gap-2 shrink-0 ml-auto">
             <span class="text-xs text-[var(--muted-foreground)] tabular-nums hidden xs:inline sm:inline">共 ${totalCount} 件${unlinkedCount ? ` · ${unlinkedCount} 待搭` : ''}</span>
+            ${totalCount > 0 ? `
+              <button type="button" class="btn-secondary !py-1 !px-2.5 text-xs ${selecting ? 'border-[var(--primary)] text-[var(--primary)] font-semibold' : ''}" data-action="toggle-selection-mode" data-kind="items" title="长按任意单品卡片也可快速进入多选">
+                ${selecting ? '退出多选' : '多选'}
+              </button>
+            ` : ''}
             ${renderZoomStepper('items')}
             <button type="button" id="btn-mobile-filters" class="sm:hidden btn-secondary !py-1.5 !px-2.5" data-action="toggle-mobile-filters">
               ${ICONS.filter}<span>筛选</span>
@@ -1750,12 +1926,14 @@ function renderOutfitCard(outfit) {
   const hasLook = Boolean(outfit.imageDataUrl);
   const showLook = hasLook && appState.outfitViewMode[outfit.id] !== 'collage';
   const isGenerating = Boolean(appState.generatingLookIds[outfit.id]);
+  const selecting = isSelectionActive('outfits');
+  const selected = isCardSelected('outfits', outfit.id);
 
   return `
-    <article class="garment-card rounded-xl overflow-hidden flex flex-col group">
-      <div class="relative aspect-[4/5] studio-frame cursor-pointer overflow-hidden flex items-center justify-center" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">
+    <article class="garment-card selectable-card ${selected ? 'is-selected' : ''} rounded-xl overflow-hidden flex flex-col group ${selecting ? 'cursor-pointer' : ''}" data-longpress-kind="outfits" data-longpress-id="${uiEsc(outfit.id)}" ${selecting ? `data-action="toggle-select-card" data-kind="outfits" data-id="${uiEsc(outfit.id)}"` : ''}>
+      <div class="relative aspect-[4/5] studio-frame cursor-pointer overflow-hidden flex items-center justify-center" ${selecting ? '' : `data-action="open-outfit" data-id="${uiEsc(outfit.id)}"`}>
         ${showLook ? `
-          <img src="${uiEsc(outfit.imageDataUrl)}" alt="${uiEsc(outfit.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]" loading="lazy" />
+          <img src="${uiEsc(outfit.imageDataUrl)}" alt="${uiEsc(outfit.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]" loading="lazy" draggable="false" />
         ` : renderOutfitCollage(items)}
         <div class="absolute top-2 left-2 flex items-center gap-1">
           <span class="card-badge-compact px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--foreground)] tabular-nums backdrop-blur-sm">
@@ -1767,33 +1945,39 @@ function renderOutfitCard(outfit) {
             </span>
           ` : ''}
         </div>
-        <div class="card-secondary-row absolute top-2 right-2">
-          <span class="card-badge-compact px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)] backdrop-blur-sm">
-            ${uiEsc(outfit.occasion || '通勤')}
-          </span>
-        </div>
-        <div class="card-hover-actions absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5">
-          ${hasLook ? `
-            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="查看超清大图">
-              高清大图
-            </button>
-            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="toggle-outfit-view" data-id="${uiEsc(outfit.id)}">
-              ${showLook ? '单品拼图' : '看 Look 图'}
-            </button>
-          ` : `
-            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm inline-flex items-center gap-1" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
-              ${ICONS.sparkles}
-              <span>${isGenerating ? 'AI 生成中…' : 'AI 生成 Look'}</span>
-            </button>
-            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
-              上传 Look
-            </button>
-          `}
-        </div>
+        ${selecting ? `
+          <div class="absolute top-2 right-2">
+            <span class="select-check-badge ${selected ? 'is-checked' : ''}" aria-hidden="true">${ICONS.check}</span>
+          </div>
+        ` : `
+          <div class="card-secondary-row absolute top-2 right-2">
+            <span class="card-badge-compact px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)] backdrop-blur-sm">
+              ${uiEsc(outfit.occasion || '通勤')}
+            </span>
+          </div>
+          <div class="card-hover-actions absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5">
+            ${hasLook ? `
+              <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="查看超清大图">
+                高清大图
+              </button>
+              <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="toggle-outfit-view" data-id="${uiEsc(outfit.id)}">
+                ${showLook ? '单品拼图' : '看 Look 图'}
+              </button>
+            ` : `
+              <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm inline-flex items-center gap-1" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
+                ${ICONS.sparkles}
+                <span>${isGenerating ? 'AI 生成中…' : 'AI 生成 Look'}</span>
+              </button>
+              <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
+                上传 Look
+              </button>
+            `}
+          </div>
+        `}
       </div>
 
       <div class="card-meta-pad p-3 sm:p-3.5 flex flex-col gap-2 flex-1">
-        <div class="flex items-start justify-between gap-2 cursor-pointer" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">
+        <div class="flex items-start justify-between gap-2 cursor-pointer" ${selecting ? '' : `data-action="open-outfit" data-id="${uiEsc(outfit.id)}"`}>
           <div class="min-w-0">
             <h3 class="card-title text-sm font-semibold text-[var(--foreground)] leading-snug truncate">${uiEsc(outfit.name)}</h3>
             <p class="text-[11px] sm:text-xs text-[var(--muted-foreground)] mt-0.5 truncate">
@@ -1806,17 +1990,19 @@ function renderOutfitCard(outfit) {
         <!-- Clickable linked item chips (Bidirectional Link!) -->
         <div class="card-secondary-row flex flex-wrap gap-1.5">
           ${items.map(it => `
-            <button type="button" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs bg-[var(--content,var(--background))] border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] transition-colors max-w-[145px]" data-action="open-item" data-id="${uiEsc(it.id)}" title="点击查看单品详情">
+            <button type="button" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs bg-[var(--content,var(--background))] border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] transition-colors max-w-[145px]" ${selecting ? 'disabled' : `data-action="open-item" data-id="${uiEsc(it.id)}"`} title="点击查看单品详情">
               <span class="w-2 h-2 rounded-full shrink-0" style="background:${uiEsc(it.color?.hex || '#888')}"></span>
               <span class="truncate">${uiEsc(it.name)}</span>
             </button>
           `).join('')}
         </div>
 
-        <div class="card-secondary-row mt-auto pt-2 border-t border-[var(--border)] flex items-center justify-between gap-2">
-          <button type="button" class="btn-secondary !py-1.5 !px-2.5" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">查看细节</button>
-          <button type="button" class="btn-primary !py-1.5 !px-3" data-action="wear-outfit" data-id="${uiEsc(outfit.id)}">今日穿这套 (+1)</button>
-        </div>
+        ${selecting ? '' : `
+          <div class="card-secondary-row mt-auto pt-2 border-t border-[var(--border)] flex items-center justify-between gap-2">
+            <button type="button" class="btn-secondary !py-1.5 !px-2.5" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">查看细节</button>
+            <button type="button" class="btn-primary !py-1.5 !px-3" data-action="wear-outfit" data-id="${uiEsc(outfit.id)}">今日穿这套 (+1)</button>
+          </div>
+        `}
       </div>
     </article>
   `;
@@ -1871,6 +2057,7 @@ function renderOutfitsGridContent() {
 
 function renderOutfitsView() {
   const f = appState.outfitFilters;
+  const selecting = isSelectionActive('outfits');
   return `
     <div class="space-y-4">
       <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3 sm:p-4 space-y-3">
@@ -1883,6 +2070,11 @@ function renderOutfitsView() {
           </div>
           <div class="flex items-center gap-2 ml-auto shrink-0">
             <span class="text-xs text-[var(--muted-foreground)] tabular-nums hidden sm:inline">共 ${appState.outfits.length} 套</span>
+            ${appState.outfits.length > 0 ? `
+              <button type="button" class="btn-secondary !py-1 !px-2.5 text-xs ${selecting ? 'border-[var(--primary)] text-[var(--primary)] font-semibold' : ''}" data-action="toggle-selection-mode" data-kind="outfits" title="长按任意搭配卡片也可快速进入多选">
+                ${selecting ? '退出多选' : '多选'}
+              </button>
+            ` : ''}
             ${renderZoomStepper('outfits')}
             <button type="button" class="btn-primary !py-1.5" data-action="new-studio-outfit">${ICONS.plus}<span>新建搭配</span></button>
           </div>
@@ -3751,32 +3943,34 @@ function render() {
     </main>
 
     <!-- Mobile & Foldable Unfolded Fixed 5-Slot Bottom Navigation -->
-    <nav id="mobile-bottom-bar" class="lg:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border)] mobile-bottom-nav" aria-label="移动端与折叠屏主导航">
-      <div class="grid grid-cols-5 items-center max-w-2xl mx-auto px-2 sm:px-6 pt-1.5">
-        <button type="button" id="mnav-items" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'items' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="items">
-          ${ICONS.hanger}
-          <span>单品库</span>
-        </button>
-        <button type="button" id="mnav-outfits" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'outfits' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="outfits">
-          ${ICONS.layers}
-          <span>搭配库</span>
-        </button>
-        <div class="flex items-center justify-center">
-          <button type="button" id="btn-mobile-add" class="inline-flex items-center justify-center gap-1 px-3.5 sm:px-5 py-2 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold shadow-sm touch-target" data-action="open-upload">
-            ${ICONS.plus}
-            <span>识图</span>
+    ${appState.selection.mode ? '' : `
+      <nav id="mobile-bottom-bar" class="lg:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[var(--border)] mobile-bottom-nav" aria-label="移动端与折叠屏主导航">
+        <div class="grid grid-cols-5 items-center max-w-2xl mx-auto px-2 sm:px-6 pt-1.5">
+          <button type="button" id="mnav-items" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'items' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="items">
+            ${ICONS.hanger}
+            <span>单品库</span>
+          </button>
+          <button type="button" id="mnav-outfits" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'outfits' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="outfits">
+            ${ICONS.layers}
+            <span>搭配库</span>
+          </button>
+          <div class="flex items-center justify-center">
+            <button type="button" id="btn-mobile-add" class="inline-flex items-center justify-center gap-1 px-3.5 sm:px-5 py-2 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold shadow-sm touch-target" data-action="open-upload">
+              ${ICONS.plus}
+              <span>识图</span>
+            </button>
+          </div>
+          <button type="button" id="mnav-studio" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'studio' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="studio">
+            ${ICONS.grid}
+            <span>搭配台</span>
+          </button>
+          <button type="button" id="mnav-ai" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'ai' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="ai">
+            ${ICONS.sparkles}
+            <span>AI 造型</span>
           </button>
         </div>
-        <button type="button" id="mnav-studio" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'studio' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="studio">
-          ${ICONS.grid}
-          <span>搭配台</span>
-        </button>
-        <button type="button" id="mnav-ai" class="flex flex-col items-center justify-center gap-0.5 py-1 text-xs touch-target ${appState.activeTab === 'ai' ? 'text-[var(--foreground)] font-semibold' : 'text-[var(--muted-foreground)]'}" data-action="switch-tab" data-tab="ai">
-          ${ICONS.sparkles}
-          <span>AI 造型</span>
-        </button>
-      </div>
-    </nav>
+      </nav>
+    `}
 
     ${appState.globalDragging ? `
       <div class="fixed inset-0 z-[90] glass-overlay backdrop-blur-md flex items-center justify-center p-6 pointer-events-none">
@@ -3788,6 +3982,7 @@ function render() {
       </div>
     ` : ''}
 
+    ${renderSelectionBar()}
     ${renderItemDrawer()}
     ${renderOutfitDrawer()}
     ${renderUploadModal()}
@@ -3825,14 +4020,205 @@ function render() {
 
 function bindEvents() {
   const root = document.getElementById('app');
+  let suppressNextClickUntil = 0;
 
   root.addEventListener('click', (e) => {
+    if (Date.now() < suppressNextClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
     const action = btn.dataset.action;
 
     if (action === 'switch-tab') {
+      exitSelectionMode();
       appState.activeTab = btn.dataset.tab;
+      render();
+      return;
+    }
+
+    // Multi-select & Batch Operations
+    if (action === 'toggle-selection-mode') {
+      const kind = btn.dataset.kind === 'outfits' ? 'outfits' : 'items';
+      if (isSelectionActive(kind)) {
+        exitSelectionMode();
+        render();
+      } else {
+        enterSelectionMode(kind, '');
+      }
+      return;
+    }
+    if (action === 'toggle-select-card') {
+      e.stopPropagation();
+      const kind = btn.dataset.kind === 'outfits' ? 'outfits' : 'items';
+      toggleCardSelection(kind, btn.dataset.id);
+      return;
+    }
+    if (action === 'exit-selection') {
+      exitSelectionMode();
+      render();
+      return;
+    }
+    if (action === 'batch-select-all') {
+      const mode = appState.selection.mode;
+      if (!mode) return;
+      const visibleIds = (mode === 'items' ? getFilteredItems() : getFilteredOutfits()).map(x => x.id);
+      const allSelected = visibleIds.length > 0 && visibleIds.every(id => appState.selection.ids.includes(id));
+      appState.selection.ids = allSelected ? [] : [...visibleIds];
+      appState.selection.confirmDelete = false;
+      render();
+      return;
+    }
+    if (action === 'batch-ask-delete') {
+      if (!appState.selection.ids.length) return;
+      appState.selection.editPanel = null;
+      appState.selection.confirmDelete = true;
+      render();
+      return;
+    }
+    if (action === 'batch-cancel-delete') {
+      appState.selection.confirmDelete = false;
+      render();
+      return;
+    }
+    if (action === 'batch-confirm-delete') {
+      const mode = appState.selection.mode;
+      const ids = [...appState.selection.ids];
+      if (!mode || !ids.length) return;
+      const now = touchNow();
+      if (mode === 'items') {
+        const res = batchDeleteItems(
+          {
+            items: appState.items,
+            outfits: appState.outfits,
+            deletedIds: appState.deletedIds,
+            studioItemIds: appState.studio.itemIds,
+          },
+          ids,
+          now
+        );
+        appState.items = res.items;
+        appState.outfits = res.outfits;
+        appState.deletedIds = res.deletedIds;
+        appState.studio.itemIds = res.studioItemIds;
+        exitSelectionMode();
+        persistState();
+        const extra = res.removedOrphanOutfits > 0 ? `，并同步清理 ${res.removedOrphanOutfits} 套空搭配` : '';
+        showToast(`已批量删除 ${res.removedItems} 件单品${extra}`);
+      } else {
+        const res = batchDeleteOutfits(
+          { outfits: appState.outfits, deletedIds: appState.deletedIds },
+          ids,
+          now
+        );
+        appState.outfits = res.outfits;
+        appState.deletedIds = res.deletedIds;
+        exitSelectionMode();
+        persistState();
+        showToast(`已批量删除 ${res.removedOutfits} 套搭配`);
+      }
+      render();
+      return;
+    }
+    if (action === 'batch-to-studio') {
+      if (appState.selection.mode !== 'items' || !appState.selection.ids.length) return;
+      const pickedIds = appState.selection.ids.filter(id => Boolean(getItemById(id))).slice(0, 8);
+      if (!pickedIds.length) return;
+      appState.studio.editingOutfitId = null;
+      appState.studio.itemIds = pickedIds;
+      appState.studio.name = '';
+      appState.studio.imageDataUrl = '';
+      appState.studio.aiGeneratedLook = false;
+      exitSelectionMode();
+      appState.activeTab = 'studio';
+      showToast(`已将 ${pickedIds.length} 件单品送入搭配台，可直接生成 Look`);
+      render();
+      return;
+    }
+    if (action === 'batch-wear-outfits') {
+      if (appState.selection.mode !== 'outfits' || !appState.selection.ids.length) return;
+      const now = touchNow();
+      const ids = [...appState.selection.ids];
+      const res = batchUpdateOutfitsMetadata(appState.outfits, ids, { incrementWear: true }, now);
+      appState.outfits = res.outfits;
+      // Also increment linked items once per selected outfit
+      const today = now.slice(0, 10);
+      for (const oid of ids) {
+        const o = appState.outfits.find(x => x.id === oid);
+        if (!o) continue;
+        for (const itemId of (o.itemIds || [])) {
+          const it = getItemById(itemId);
+          if (it) {
+            it.wearCount = (Number(it.wearCount) || 0) + 1;
+            it.lastWorn = today;
+            it.updatedAt = now;
+          }
+        }
+      }
+      exitSelectionMode();
+      persistState();
+      showToast(`已为 ${res.updatedCount} 套搭配及关联单品记录穿着 +1`);
+      render();
+      return;
+    }
+    if (action === 'batch-open-season') {
+      appState.selection.confirmDelete = false;
+      appState.selection.editPanel = appState.selection.editPanel === 'season' ? null : 'season';
+      render();
+      return;
+    }
+    if (action === 'batch-open-category') {
+      appState.selection.confirmDelete = false;
+      appState.selection.editPanel = appState.selection.editPanel === 'category' ? null : 'category';
+      render();
+      return;
+    }
+    if (action === 'batch-close-panel') {
+      appState.selection.editPanel = null;
+      render();
+      return;
+    }
+    if (action === 'batch-draft-season') {
+      const s = btn.dataset.val;
+      const set = new Set(appState.selection.draftSeasons || []);
+      if (set.has(s) && set.size > 1) set.delete(s);
+      else set.add(s);
+      appState.selection.draftSeasons = SEASONS.filter(x => set.has(x));
+      render();
+      return;
+    }
+    if (action === 'batch-apply-season') {
+      const mode = appState.selection.mode;
+      const ids = [...appState.selection.ids];
+      const seasons = appState.selection.draftSeasons || [];
+      if (!mode || !ids.length || !seasons.length) return;
+      const now = touchNow();
+      if (mode === 'items') {
+        const res = batchUpdateItemsMetadata(appState.items, ids, { seasons }, now);
+        appState.items = res.items;
+        showToast(`已更新 ${res.updatedCount} 件单品季节为：${seasons.join(' / ')}`);
+      } else {
+        const res = batchUpdateOutfitsMetadata(appState.outfits, ids, { seasons }, now);
+        appState.outfits = res.outfits;
+        showToast(`已更新 ${res.updatedCount} 套搭配季节为：${seasons.join(' / ')}`);
+      }
+      exitSelectionMode();
+      persistState();
+      render();
+      return;
+    }
+    if (action === 'batch-apply-category') {
+      if (appState.selection.mode !== 'items' || !appState.selection.ids.length) return;
+      const cat = btn.dataset.val;
+      if (!cat) return;
+      const now = touchNow();
+      const res = batchUpdateItemsMetadata(appState.items, appState.selection.ids, { category: cat }, now);
+      appState.items = res.items;
+      exitSelectionMode();
+      persistState();
+      showToast(`已将 ${res.updatedCount} 件单品分类修改为「${cat}」`);
       render();
       return;
     }
@@ -4887,9 +5273,14 @@ function bindEvents() {
       fileHost.addEventListener('change', handlePersistentFileChange);
     }
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && appState.lightbox) {
-        appState.lightbox = null;
-        render();
+      if (e.key === 'Escape') {
+        if (appState.lightbox) {
+          appState.lightbox = null;
+          render();
+        } else if (appState.selection.mode) {
+          exitSelectionMode();
+          render();
+        }
       }
     });
   }
@@ -5226,11 +5617,75 @@ function bindEvents() {
     }, 150);
   });
 
+  // Long-press (420ms) multi-select recognizer for Items & Outfits cards (touch + desktop mouse)
+  let longPressTimer = null;
+  let longPressStart = null;
+  const LONG_PRESS_MS = 420;
+  const LONG_PRESS_MOVE_PX = 10;
+
+  const cancelLongPress = () => {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    longPressStart = null;
+  };
+
+  const startLongPress = (targetEl, clientX, clientY) => {
+    cancelLongPress();
+    const card = targetEl?.closest?.('[data-longpress-kind]');
+    if (!card) return;
+    const kind = card.dataset.longpressKind;
+    const id = card.dataset.longpressId;
+    if (!kind || !id) return;
+    // Skip when pressing directly on an inner action button outside selection mode
+    if (!isSelectionActive(kind) && targetEl.closest('button')) return;
+    longPressStart = { x: clientX, y: clientY, kind, id };
+    longPressTimer = setTimeout(() => {
+      const st = longPressStart;
+      cancelLongPress();
+      if (!st) return;
+      suppressNextClickUntil = Date.now() + 480;
+      if (isSelectionActive(st.kind)) {
+        toggleCardSelection(st.kind, st.id);
+      } else {
+        enterSelectionMode(st.kind, st.id);
+      }
+    }, LONG_PRESS_MS);
+  };
+
+  root.addEventListener('contextmenu', (e) => {
+    if (e.target.closest('[data-longpress-kind]')) {
+      e.preventDefault();
+    }
+  });
+
+  root.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    startLongPress(e.target, e.clientX, e.clientY);
+  });
+
+  root.addEventListener('mousemove', (e) => {
+    if (!longPressStart) return;
+    if (Math.hypot(e.clientX - longPressStart.x, e.clientY - longPressStart.y) > LONG_PRESS_MOVE_PX) {
+      cancelLongPress();
+    }
+  });
+
+  root.addEventListener('mouseup', cancelLongPress);
+  root.addEventListener('mouseleave', cancelLongPress);
+
   // Two-finger Pinch-to-Zoom for Items/Outfits gallery grids & HD Lightbox
   let pinchState = null;
   const touchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
 
   root.addEventListener('touchstart', (e) => {
+    if (e.touches && e.touches.length === 1) {
+      pinchState = null;
+      startLongPress(e.target, e.touches[0].clientX, e.touches[0].clientY);
+      return;
+    }
+    cancelLongPress();
     if (!e.touches || e.touches.length !== 2) {
       pinchState = null;
       return;
@@ -5255,7 +5710,15 @@ function bindEvents() {
   }, { passive: true });
 
   root.addEventListener('touchmove', (e) => {
+    if (longPressStart && e.touches && e.touches.length === 1) {
+      const dx = e.touches[0].clientX - longPressStart.x;
+      const dy = e.touches[0].clientY - longPressStart.y;
+      if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) {
+        cancelLongPress();
+      }
+    }
     if (!pinchState || !e.touches || e.touches.length !== 2) return;
+    cancelLongPress();
     const dist = touchDist(e.touches[0], e.touches[1]);
     if (pinchState.startDist < 20) return;
     const ratio = dist / pinchState.startDist;
@@ -5289,12 +5752,18 @@ function bindEvents() {
   }, { passive: false });
 
   root.addEventListener('touchend', (e) => {
+    cancelLongPress();
     if (!e.touches || e.touches.length < 2) {
       if (pinchState?.mode === 'lightbox' && appState.lightbox) {
         render();
       }
       pinchState = null;
     }
+  }, { passive: true });
+
+  root.addEventListener('touchcancel', () => {
+    cancelLongPress();
+    pinchState = null;
   }, { passive: true });
 }
 
