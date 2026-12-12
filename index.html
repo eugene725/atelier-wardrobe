@@ -2945,24 +2945,14 @@ function analyzeImagePixels(rgba, width, height, fileName = '') {
   };
 }
 
-// Browser helpers: load File/DataURL -> resize -> extract pixels -> build high-res crop & cutout PNG
-function loadImageFileToPixels(fileOrDataUrl) {
+// Browser helpers: load File/DataURL -> fast resize -> lazy pixel extraction -> instant garment crop
+function loadImageFileToPixels(fileOrDataUrl, options = {}) {
+  const eagerAnalyze = options.eagerAnalyze !== false;
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const maxAnalyze = 220;
-      const scale = Math.min(1, maxAnalyze / Math.max(img.width, img.height));
-      const aw = Math.max(32, Math.round(img.width * scale));
-      const ah = Math.max(32, Math.round(img.height * scale));
-      const aCanvas = document.createElement('canvas');
-      aCanvas.width = aw;
-      aCanvas.height = ah;
-      const aCtx = aCanvas.getContext('2d');
-      aCtx.drawImage(img, 0, 0, aw, ah);
-      const imageData = aCtx.getImageData(0, 0, aw, ah);
-
-      // High-res working canvas (up to 1200px) so cropped garments (e.g. shoes / tops) stay sharp
-      const maxWork = 1200;
+      // Working canvas (max 960px) gives crisp garment crops while keeping decode & draw fast on mobile
+      const maxWork = 960;
       const wScale = Math.min(1, maxWork / Math.max(img.width, img.height));
       const ww = Math.max(64, Math.round(img.width * wScale));
       const wh = Math.max(64, Math.round(img.height * wScale));
@@ -2971,44 +2961,81 @@ function loadImageFileToPixels(fileOrDataUrl) {
       workCanvas.height = wh;
       workCanvas.getContext('2d').drawImage(img, 0, 0, ww, wh);
 
-      // Sharper, compact JPEG (max 1024px) for Vision LLM spatial detection
-      const maxLlm = 1024;
-      const lScale = Math.min(1, maxLlm / Math.max(img.width, img.height));
-      const lw = Math.max(64, Math.round(img.width * lScale));
-      const lh = Math.max(64, Math.round(img.height * lScale));
+      // Compact 768px JPEG (q=0.78, ~35-55KB) dramatically speeds up mobile upload & Vision LLM latency
+      const maxLlm = 768;
+      const lScale = Math.min(1, maxLlm / Math.max(ww, wh));
+      const lw = Math.max(64, Math.round(ww * lScale));
+      const lh = Math.max(64, Math.round(wh * lScale));
       const lCanvas = document.createElement('canvas');
       lCanvas.width = lw;
       lCanvas.height = lh;
       const lCtx = lCanvas.getContext('2d');
       lCtx.fillStyle = '#FFFFFF';
       lCtx.fillRect(0, 0, lw, lh);
-      lCtx.drawImage(img, 0, 0, lw, lh);
-      const llmImageDataUrl = lCanvas.toDataURL('image/jpeg', 0.86);
+      lCtx.drawImage(workCanvas, 0, 0, lw, lh);
+      const llmImageDataUrl = lCanvas.toDataURL('image/jpeg', 0.78);
 
-      // Display-resolution compressed image (max 520px) for storage efficiency
-      const maxDisplay = 520;
-      const dScale = Math.min(1, maxDisplay / Math.max(img.width, img.height));
-      const dw = Math.max(48, Math.round(img.width * dScale));
-      const dh = Math.max(48, Math.round(img.height * dScale));
-      const dCanvas = document.createElement('canvas');
-      dCanvas.width = dw;
-      dCanvas.height = dh;
-      const dCtx = dCanvas.getContext('2d');
-      dCtx.drawImage(img, 0, 0, dw, dh);
-      const imageDataUrl = dCanvas.toDataURL('image/png');
+      // Lazily materialize display JPEG (max 520px) and local CV pixel buffer only when actually needed
+      let cachedDisplayCanvas = null;
+      let cachedDisplayDataUrl = '';
+      const getDisplayCanvas = () => {
+        if (cachedDisplayCanvas) return cachedDisplayCanvas;
+        const maxDisplay = 520;
+        const dScale = Math.min(1, maxDisplay / Math.max(ww, wh));
+        const dw = Math.max(48, Math.round(ww * dScale));
+        const dh = Math.max(48, Math.round(wh * dScale));
+        const dCanvas = document.createElement('canvas');
+        dCanvas.width = dw;
+        dCanvas.height = dh;
+        const dCtx = dCanvas.getContext('2d');
+        dCtx.fillStyle = '#FFFFFF';
+        dCtx.fillRect(0, 0, dw, dh);
+        dCtx.drawImage(workCanvas, 0, 0, dw, dh);
+        cachedDisplayCanvas = dCanvas;
+        return dCanvas;
+      };
+      const getDisplayDataUrl = () => {
+        if (!cachedDisplayDataUrl) {
+          cachedDisplayDataUrl = getDisplayCanvas().toDataURL('image/jpeg', 0.86);
+        }
+        return cachedDisplayDataUrl;
+      };
+
+      let cachedAnalyze = null;
+      const getAnalyzePixels = () => {
+        if (cachedAnalyze) return cachedAnalyze;
+        const maxAnalyze = 200;
+        const aScale = Math.min(1, maxAnalyze / Math.max(ww, wh));
+        const aw = Math.max(32, Math.round(ww * aScale));
+        const ah = Math.max(32, Math.round(wh * aScale));
+        const aCanvas = document.createElement('canvas');
+        aCanvas.width = aw;
+        aCanvas.height = ah;
+        const aCtx = aCanvas.getContext('2d');
+        aCtx.drawImage(workCanvas, 0, 0, aw, ah);
+        cachedAnalyze = {
+          imageData: aCtx.getImageData(0, 0, aw, ah),
+          width: aw,
+          height: ah,
+        };
+        return cachedAnalyze;
+      };
+
+      const initialAnalyze = eagerAnalyze ? getAnalyzePixels() : null;
+      const initialDisplayUrl = eagerAnalyze ? getDisplayDataUrl() : '';
 
       resolve({
-        imageData,
-        width: aw,
-        height: ah,
-        imageDataUrl,
+        imageData: initialAnalyze ? initialAnalyze.imageData : null,
+        width: initialAnalyze ? initialAnalyze.width : 0,
+        height: initialAnalyze ? initialAnalyze.height : 0,
+        imageDataUrl: initialDisplayUrl,
         llmImageDataUrl,
         workCanvas,
         workWidth: ww,
         workHeight: wh,
-        displayCanvas: dCanvas,
-        displayWidth: dw,
-        displayHeight: dh,
+        getDisplayCanvas,
+        getDisplayDataUrl,
+        getAnalyzePixels,
       });
     };
     let objectUrl = '';
@@ -3156,6 +3183,41 @@ function hexToRgbTuple(hex) {
   ];
 }
 
+function buildGarmentCropDataUrl(workCanvas, box2d, maxDim = 480) {
+  const W = workCanvas.width;
+  const H = workCanvas.height;
+  const [ymin, xmin, ymax, xmax] = box2d;
+
+  const bx0 = Math.max(0, Math.floor((xmin / 1000) * W));
+  const by0 = Math.max(0, Math.floor((ymin / 1000) * H));
+  const bx1 = Math.min(W, Math.ceil((xmax / 1000) * W));
+  const by1 = Math.min(H, Math.ceil((ymax / 1000) * H));
+  const bw = Math.max(16, bx1 - bx0);
+  const bh = Math.max(16, by1 - by0);
+
+  // Clean tight rectangular garment crop with 7% balanced margin
+  const rPadX = Math.max(5, Math.round(bw * 0.07));
+  const rPadY = Math.max(5, Math.round(bh * 0.07));
+  const rx0 = Math.max(0, bx0 - rPadX);
+  const ry0 = Math.max(0, by0 - rPadY);
+  const rx1 = Math.min(W, bx1 + rPadX);
+  const ry1 = Math.min(H, by1 + rPadY);
+  const sw = Math.max(16, rx1 - rx0);
+  const sh = Math.max(16, ry1 - ry0);
+
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const tw = Math.max(32, Math.round(sw * scale));
+  const th = Math.max(32, Math.round(sh * scale));
+  const rectCanvas = document.createElement('canvas');
+  rectCanvas.width = tw;
+  rectCanvas.height = th;
+  const ctx = rectCanvas.getContext('2d');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, tw, th);
+  ctx.drawImage(workCanvas, rx0, ry0, sw, sh, 0, 0, tw, th);
+  return rectCanvas.toDataURL('image/jpeg', 0.86);
+}
+
 function buildGarmentCropAndCutout(workCanvas, box2d, targetHex, category) {
   const W = workCanvas.width;
   const H = workCanvas.height;
@@ -3168,18 +3230,7 @@ function buildGarmentCropAndCutout(workCanvas, box2d, targetHex, category) {
   const bw = Math.max(16, bx1 - bx0);
   const bh = Math.max(16, by1 - by0);
 
-  // 1. Clean tight rectangular garment crop (with 8% margin) for "单品裁切" view
-  const rPadX = Math.max(6, Math.round(bw * 0.08));
-  const rPadY = Math.max(6, Math.round(bh * 0.08));
-  const rx0 = Math.max(0, bx0 - rPadX);
-  const ry0 = Math.max(0, by0 - rPadY);
-  const rx1 = Math.min(W, bx1 + rPadX);
-  const ry1 = Math.min(H, by1 + rPadY);
-  const rectCanvas = document.createElement('canvas');
-  rectCanvas.width = Math.max(16, rx1 - rx0);
-  rectCanvas.height = Math.max(16, ry1 - ry0);
-  rectCanvas.getContext('2d').drawImage(workCanvas, rx0, ry0, rectCanvas.width, rectCanvas.height, 0, 0, rectCanvas.width, rectCanvas.height);
-  const cropDataUrl = resizeCanvasToMax(rectCanvas, 520).toDataURL('image/jpeg', 0.90);
+  const cropDataUrl = buildGarmentCropDataUrl(workCanvas, box2d, 480);
 
   // 2. Wider padded crop (22% X / 18% Y) so GrabCut captures surrounding background colors cleanly
   const padX = Math.max(10, Math.round(bw * 0.22));
@@ -3405,35 +3456,33 @@ function extractVisionApiError(status, bodyText) {
 // Optional BYOK Vision LLM enhancement (defaults to Google Gemini; detects single OR multiple garments + tight box_2d)
 async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
   if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) return null;
-  const prompt = `你是一位专业服装买手、视觉检测专家与造型师。请仔细观察整张图片，识别出前景主体穿着或展示的**所有**独立服饰单品，严格只返回一个 JSON 对象（不要输出 markdown 代码块或额外解释）：
+  const prompt = `识别图中前景主体穿着或展示的**全部**服饰单品，仅输出合法JSON：
 {
-  "sceneType": "outfit(人物全身/半身穿搭或对镜自拍) | flatlay(干净背景的单件衣物平铺/商品图) | complex(复杂背景中的单件衣物)",
-  "outfitName": "如果是人物穿搭照，起一个简短优雅的中文穿搭名（如：藏蓝T恤浅蓝牛仔清爽日常Look）；若仅单件平铺填空气字符串",
-  "items": [
-    {
-      "name": "简短优雅的中文单品名（如：藏蓝圆领纯棉短袖T恤、浅蓝水洗直筒牛仔裤、白色极简低帮板鞋）",
-      "category": "必须是以下之一: 外套, 上装, 下装, 连衣裙, 鞋履, 包袋, 配饰",
-      "subCategory": "具体子品类（如：风衣、西装外套、夹克、衬衫、针织衫、T恤、卫衣、阔腿裤、牛仔裤、西裤、短裤、半身裙、连衣裙、乐福鞋、运动鞋、板鞋、短靴、托特包、围巾）",
-      "seasons": ["春", "夏", "秋", "冬" 中的一个或多个],
-      "colorName": "准确中文颜色名（如：藏青、浅丹宁蓝、纯白、象牙白、燕麦米、炭黑、深咖）",
-      "colorHex": "该单品主体颜色的6位十六进制色值，如 #263652",
-      "pattern": "必须是以下之一: 纯色, 条纹, 格纹, 印花",
-      "fabric": "推测面料（如：精梳纯棉、水洗丹宁、头层牛皮、帆布、精纺羊毛、真丝、羊绒）",
-      "warmth": 1到5整数(1最薄夏季,5最厚严冬),
-      "silhouette": "必须是以下之一: slim, regular, oversized",
-      "style": "必须是以下之一: 极简通勤, 法式松弛, 智性学院, 日常休闲, 轻礼场合",
-      "occasions": ["日常通勤", "商务会议", "周末漫步", "约会聚餐", "差旅出行" 中最适配的1至3个],
-      "box_2d": [ymin, xmin, ymax, xmax],
-      "reason": "18字以内的版型与材质视觉说明"
-    }
-  ]
+  "sceneType": "outfit|flatlay|complex",
+  "outfitName": "穿搭简名(单件平铺留空)",
+  "items": [{
+    "name": "简短中文单品名(如藏蓝圆领短袖T恤)",
+    "category": "外套|上装|下装|连衣裙|鞋履|包袋|配饰",
+    "subCategory": "具体子品类(如T恤/牛仔裤/运动鞋/夹克)",
+    "seasons": ["春","夏","秋","冬"中适配季节],
+    "colorName": "中文颜色名",
+    "colorHex": "#RRGGBB",
+    "pattern": "纯色|条纹|格纹|印花",
+    "fabric": "面料",
+    "warmth": 1到5整数,
+    "silhouette": "slim|regular|oversized",
+    "style": "极简通勤|法式松弛|智性学院|日常休闲|轻礼场合",
+    "occasions": ["日常通勤","商务会议","周末漫步","约会聚餐","差旅出行"中1-2个],
+    "box_2d": [ymin,xmin,ymax,xmax],
+    "reason": "12字内版型材质特征"
+  }]
 }
-关键规则（务必严格遵守）：
-1. **全身/半身穿搭必须全部拆出**：只要画面中清晰可见多件服饰（如外套、内搭/T恤、牛仔裤/长裤/半裙、鞋子、时尚包袋），必须逐一放入 items 数组，绝不能漏掉裤子或鞋子！例如穿 T恤 + 牛仔裤 + 鞋子 -> items 必须返回 3 项。
-2. **一双鞋合并为 1 件**：左右两只鞋合并为 1 条 category="鞋履"，box_2d 紧密框住两只鞋整体。
-3. **忽略非服饰杂物与镜面远景**：不要识别手机、咖啡杯、一次性牛皮纸袋/塑料购物袋、电梯墙/镜子背景；若是对镜自拍，只识别最前景人物身上的单品，忽略镜中无限反射小影。
-4. **精准 box_2d 坐标**：[ymin, xmin, ymax, xmax] 为 0 到 1000 的整数（ymin 顶部、xmin 左侧、ymax 底部、xmax 右侧），紧密贴合该单品本身外沿，尽量不要把人脸、大片墙面或相邻衣物包进去。
-文件名线索: ${fileName || '未知'}`;
+规则：
+1. 全身/半身穿搭必须拆出每件可见单品(如T恤+牛仔裤+鞋子=3项)，绝不漏掉裤子或鞋子。
+2. 左右两只鞋合为1项鞋履，box_2d框住整双鞋。
+3. 忽略手机/水杯/一次性纸袋/塑料袋/背景杂物/镜中远景反射影。
+4. box_2d为0-1000整数[ymin,xmin,ymax,xmax]，紧贴该单品外沿。
+文件名:${fileName || ''}`;
 
   const provider = apiConfig.provider || 'gemini';
   const model = (apiConfig.model || (provider === 'gemini' ? 'gemini-3.8-flash' : 'gpt-4o-mini')).trim().replace(/^models\//i, '');
@@ -3611,68 +3660,45 @@ function buildLlmTopCandidates(category) {
 }
 
 async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfig = null) {
-  const loaded = await loadImageFileToPixels(fileOrDataUrl);
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  const hasVisionLlm = Boolean(apiConfig && apiConfig.apiKey && apiConfig.enabled);
+  const loaded = await loadImageFileToPixels(fileOrDataUrl, { eagerAnalyze: !hasVisionLlm });
   const effectiveName = fileName || (fileOrDataUrl && fileOrDataUrl.name) || '';
-  const cvResult = analyzeImagePixels(
-    loaded.imageData.data,
-    loaded.width,
-    loaded.height,
-    effectiveName
-  );
 
-  const llmRes = await analyzeWithVisionLLM(loaded.llmImageDataUrl || loaded.imageDataUrl, effectiveName, apiConfig);
+  const llmRes = hasVisionLlm
+    ? await analyzeWithVisionLLM(loaded.llmImageDataUrl || loaded.getDisplayDataUrl(), effectiveName, apiConfig)
+    : null;
 
-  // Path A: Vision LLM succeeded with 1+ detected items
+  // Path A: Vision LLM succeeded -> instant box_2d crop-only (zero local CV & zero cutout CPU overhead!)
   if (llmRes && llmRes.ok && Array.isArray(llmRes.items) && llmRes.items.length > 0) {
     const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
     const totalDetected = llmRes.items.length;
     const isMulti = totalDetected > 1;
-    const isFlatlaySingle = totalDetected === 1 && llmRes.sceneType === 'flatlay';
-    const fullFlatlayCutoutOk = isFlatlaySingle && cvResult.cutoutReliable && (cvResult.segmentation?.borderTouchRatio ?? 1) <= 0.38;
-
-    const fullFlatlayCutoutUrl = fullFlatlayCutoutOk
-      ? (cvResult.segmentation.alreadyTransparent
-          ? loaded.imageDataUrl
-          : buildCutoutDataUrl(loaded.workCanvas, cvResult.segmentation.alphaMask || cvResult.segmentation.mask, loaded.width, loaded.height, { trim: true, maxDim: 520 }))
-      : null;
+    const fallbackColor = matchNamedColor(150, 150, 150);
 
     const results = llmRes.items.map((llmItem, idx) => {
-      const color = resolveLlmColor(llmItem.colorHex, llmItem.colorName, cvResult.color);
+      const color = resolveLlmColor(llmItem.colorHex, llmItem.colorName, fallbackColor);
       const shape = inferShapeFromCategory(llmItem.category, llmItem.subCategory, llmItem.name);
 
-      let itemImageDataUrl = loaded.imageDataUrl;
-      let cutoutDataUrl = loaded.imageDataUrl;
-      let cutoutReliable = false;
+      let itemImageDataUrl = '';
       let croppedFromOutfit = false;
 
-      if (fullFlatlayCutoutOk && fullFlatlayCutoutUrl) {
-        itemImageDataUrl = loaded.imageDataUrl;
-        cutoutDataUrl = fullFlatlayCutoutUrl;
-        cutoutReliable = true;
-      } else if (llmItem.box_2d && loaded.workCanvas) {
-        const cropCut = buildGarmentCropAndCutout(loaded.workCanvas, llmItem.box_2d, color.hex, llmItem.category);
-        itemImageDataUrl = cropCut.cropDataUrl;
-        cutoutDataUrl = cropCut.cutoutDataUrl;
-        cutoutReliable = cropCut.cutoutReliable;
+      if (llmItem.box_2d && loaded.workCanvas) {
+        itemImageDataUrl = buildGarmentCropDataUrl(loaded.workCanvas, llmItem.box_2d, 480);
         croppedFromOutfit = true;
-      } else if (cvResult.cutoutReliable && !cvResult.segmentation.alreadyTransparent) {
-        cutoutDataUrl = buildCutoutDataUrl(loaded.workCanvas, cvResult.segmentation.alphaMask || cvResult.segmentation.mask, loaded.width, loaded.height, { trim: true, maxDim: 520 });
-        cutoutReliable = true;
+      } else {
+        itemImageDataUrl = loaded.getDisplayDataUrl();
       }
 
       const reasons = [];
       if (isMulti) {
         reasons.push(`${providerLabel} 同图拆出 ${idx + 1}/${totalDetected}`);
       } else {
-        reasons.push(`已由 ${providerLabel} 完成多模态识别`);
+        reasons.push(`已由 ${providerLabel} 识别`);
       }
       if (llmItem.reason) reasons.push(llmItem.reason);
       reasons.push(`主色「${color.name}」(${color.family}) · ${llmItem.pattern}${llmItem.fabric ? ` · ${llmItem.fabric}` : ''}`);
-      if (croppedFromOutfit) {
-        reasons.push(cutoutReliable ? '已自动定位单品并完成智能抠图' : '已自动定位并精准裁切单品');
-      } else if (cutoutReliable) {
-        reasons.push('已完成背景智能抠图');
-      }
+      if (croppedFromOutfit) reasons.push('已自动单品裁切');
 
       return {
         name: llmItem.name || `${color.name}${llmItem.subCategory}`,
@@ -3698,38 +3724,33 @@ async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfig = nul
         reasons,
         box_2d: llmItem.box_2d || null,
         croppedFromOutfit,
-        cutoutReliable,
+        cutoutReliable: false,
         imageDataUrl: itemImageDataUrl,
-        cutoutDataUrl,
-        useCutout: cutoutReliable,
-        engineLabel: `${providerLabel} + 智能抠图`,
+        cutoutDataUrl: '',
+        useCutout: false,
+        engineLabel: `${providerLabel} · 单品裁切`,
         llmError: '',
       };
     });
 
+    const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
     return {
       items: results,
       sceneType: llmRes.sceneType || (isMulti ? 'outfit' : 'flatlay'),
       outfitName: llmRes.outfitName || '',
-      sourceImageDataUrl: loaded.imageDataUrl,
-      engineLabel: `${providerLabel} + 智能抠图`,
+      sourceImageDataUrl: loaded.imageDataUrl || '',
+      engineLabel: `${providerLabel} · 单品裁切`,
       llmError: '',
+      elapsedMs,
     };
   }
 
-  // Path B: Local pixel CV fallback (no API key or API call failed)
-  let cutoutDataUrl = loaded.imageDataUrl;
-  if (cvResult.cutoutReliable && !cvResult.segmentation.alreadyTransparent) {
-    cutoutDataUrl = buildCutoutDataUrl(
-      loaded.workCanvas || loaded.displayCanvas,
-      cvResult.segmentation.alphaMask || cvResult.segmentation.mask,
-      loaded.width,
-      loaded.height,
-      { trim: true, maxDim: 520 }
-    );
-  } else if (!cvResult.cutoutReliable) {
-    cvResult.reasons.push('背景较复杂，已保留原图（启用 Gemini 可自动拆出全身多件单品并精准抠图）');
-  }
+  // Path B: Local pixel CV fallback (no API key or API call failed) -> lazily extract pixels only now
+  const px = loaded.imageData
+    ? { imageData: loaded.imageData, width: loaded.width, height: loaded.height }
+    : loaded.getAnalyzePixels();
+  const cvResult = analyzeImagePixels(px.imageData.data, px.width, px.height, effectiveName);
+  const displayUrl = loaded.imageDataUrl || loaded.getDisplayDataUrl();
 
   if (llmRes && !llmRes.ok) {
     cvResult.reasons.unshift(`外部模型暂未生效（${llmRes.error}），已自动回退本地像素引擎`);
@@ -3738,20 +3759,23 @@ async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfig = nul
   const singleItem = {
     ...cvResult,
     croppedFromOutfit: false,
-    imageDataUrl: loaded.imageDataUrl,
-    cutoutDataUrl,
-    useCutout: cvResult.cutoutReliable,
+    cutoutReliable: false,
+    imageDataUrl: displayUrl,
+    cutoutDataUrl: '',
+    useCutout: false,
     engineLabel: '内置像素视觉引擎',
     llmError: llmRes && !llmRes.ok ? llmRes.error : '',
   };
 
+  const elapsedMs = Math.round((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
   return {
     items: [singleItem],
     sceneType: cvResult.cutoutReliable ? 'flatlay' : 'complex',
     outfitName: '',
-    sourceImageDataUrl: loaded.imageDataUrl,
+    sourceImageDataUrl: displayUrl,
     engineLabel: '内置像素视觉引擎',
     llmError: llmRes && !llmRes.ok ? llmRes.error : '',
+    elapsedMs,
   };
 }
 
@@ -3764,6 +3788,7 @@ async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig = null
     sceneType: res.sceneType,
     outfitName: res.outfitName,
     sourceImageDataUrl: res.sourceImageDataUrl,
+    elapsedMs: res.elapsedMs,
   };
 }
 
@@ -7241,11 +7266,29 @@ async function handleIncomingFiles(fileList) {
   appState.uploadModal.analyzing = true;
   render();
 
+  const batch = files.slice(0, 8);
   const newDrafts = [];
   const multiSummaries = [];
-  for (const file of files.slice(0, 8)) {
-    try {
-      const res = await recognizeImageItems(file, file.name, appState.apiConfig);
+  const CONCURRENCY = 3;
+
+  for (let start = 0; start < batch.length; start += CONCURRENCY) {
+    const chunk = batch.slice(start, start + CONCURRENCY);
+    const settled = await Promise.all(
+      chunk.map(async (file) => {
+        try {
+          const res = await recognizeImageItems(file, file.name, appState.apiConfig);
+          return { ok: true, file, res };
+        } catch {
+          return { ok: false, file };
+        }
+      })
+    );
+    for (const entry of settled) {
+      if (!entry.ok) {
+        showToast(`「${entry.file.name}」读取失败，已跳过`, 'error');
+        continue;
+      }
+      const { file, res } = entry;
       const detectedItems = Array.isArray(res?.items) && res.items.length > 0 ? res.items : [];
       const groupId = uid('grp');
       for (let i = 0; i < detectedItems.length; i++) {
@@ -7264,10 +7307,9 @@ async function handleIncomingFiles(fileList) {
       }
       if (detectedItems.length > 1) {
         const cats = detectedItems.map(it => it.subCategory || it.category).join('、');
-        multiSummaries.push(`已从图片智能拆出 ${detectedItems.length} 件单品（${cats}）`);
+        const sec = res.elapsedMs ? ` · ${(res.elapsedMs / 1000).toFixed(1)}s` : '';
+        multiSummaries.push(`已拆出 ${detectedItems.length} 件单品（${cats}）${sec}`);
       }
-    } catch {
-      showToast(`「${file.name}」读取失败，已跳过`, 'error');
     }
   }
 
@@ -8655,12 +8697,12 @@ function renderUploadModal() {
             </div>
 
             <div class="p-3 rounded-xl bg-[var(--content,var(--background))] border border-dashed border-[var(--border)] text-center text-xs text-[var(--muted-foreground)]">
-              支持单件平铺照与全身穿搭/对镜自拍照：启用 Gemini 后可自动拆出同图全部单品（如 T 恤、牛仔裤、鞋子），并逐件精准定位与智能抠图。
+              支持单件平铺照与全身穿搭/对镜自拍照：启用 Gemini 后自动极速拆出全部单品（如 T 恤、牛仔裤、鞋子）并精准单品裁切。
             </div>
 
             <!-- One-click Pixel Sample Recognition Tests -->
             <div class="space-y-2">
-              <div class="text-xs text-[var(--muted-foreground)]">没有现成照片？点击下方内置样本，立即体验真实像素识别与自动抠图：</div>
+              <div class="text-xs text-[var(--muted-foreground)]">没有现成照片？点击下方内置样本，立即体验自动识别入库：</div>
               <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 ${SAMPLE_DROP_PRESETS.map(p => `
                   <button type="button" class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] hover:border-[var(--primary)] text-left transition-colors" data-action="recognize-sample" data-key="${uiEsc(p.key)}">
@@ -8673,7 +8715,7 @@ function renderUploadModal() {
 
             ${u.analyzing ? `
               <div class="p-6 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-center space-y-2">
-                <div class="text-sm font-medium text-[var(--primary)]">正在识别图片中的全部服饰单品、精准定位并智能抠图...</div>
+                <div class="text-sm font-medium text-[var(--primary)]">正在极速识别全部单品并自动裁切...</div>
               </div>
             ` : ''}
 
@@ -8692,21 +8734,14 @@ function renderUploadModal() {
                 ${u.drafts.map((d, idx) => `
                   <div class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] grid grid-cols-1 sm:grid-cols-12 gap-3.5">
                     <div class="sm:col-span-4 space-y-2">
-                      <div class="relative aspect-[4/5] studio-frame ${d.useCutout ? 'cutout-checker' : ''} rounded-xl overflow-hidden flex items-center justify-center p-2">
-                        <img src="${uiEsc(d.useCutout ? d.cutoutDataUrl : d.imageDataUrl)}" alt="${uiEsc(d.name)}" class="max-h-full max-w-full object-contain" />
+                      <div class="relative aspect-[4/5] studio-frame rounded-xl overflow-hidden flex items-center justify-center p-2">
+                        <img src="${uiEsc(d.imageDataUrl)}" alt="${uiEsc(d.name)}" class="max-h-full max-w-full object-contain rounded-lg" />
                         <span class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--success)] tabular-nums">置信度 ${d.confidence}%</span>
                         ${d.sourceGroupSize > 1 ? `<span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)]">同图拆出 ${d.sourceIndex}/${d.sourceGroupSize}</span>` : ''}
                       </div>
-                      ${d.cutoutReliable ? `
-                        <div class="flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5">
-                          <button type="button" class="flex-1 py-1 rounded text-xs ${d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="1">智能抠图</button>
-                          <button type="button" class="flex-1 py-1 rounded text-xs ${!d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="0">${d.croppedFromOutfit ? '单品裁切' : '原图'}</button>
-                        </div>
-                      ` : `
-                        <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
-                          ${d.croppedFromOutfit ? '已自动精准裁切单品' : '复杂背景 · 已保留原图'}
-                        </div>
-                      `}
+                      <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+                        ${d.croppedFromOutfit ? '单品裁切' : '原图展示'}
+                      </div>
                     </div>
 
                     <div class="sm:col-span-8 space-y-2.5">

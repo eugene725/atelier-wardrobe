@@ -912,11 +912,29 @@ async function handleIncomingFiles(fileList) {
   appState.uploadModal.analyzing = true;
   render();
 
+  const batch = files.slice(0, 8);
   const newDrafts = [];
   const multiSummaries = [];
-  for (const file of files.slice(0, 8)) {
-    try {
-      const res = await recognizeImageItems(file, file.name, appState.apiConfig);
+  const CONCURRENCY = 3;
+
+  for (let start = 0; start < batch.length; start += CONCURRENCY) {
+    const chunk = batch.slice(start, start + CONCURRENCY);
+    const settled = await Promise.all(
+      chunk.map(async (file) => {
+        try {
+          const res = await recognizeImageItems(file, file.name, appState.apiConfig);
+          return { ok: true, file, res };
+        } catch {
+          return { ok: false, file };
+        }
+      })
+    );
+    for (const entry of settled) {
+      if (!entry.ok) {
+        showToast(`「${entry.file.name}」读取失败，已跳过`, 'error');
+        continue;
+      }
+      const { file, res } = entry;
       const detectedItems = Array.isArray(res?.items) && res.items.length > 0 ? res.items : [];
       const groupId = uid('grp');
       for (let i = 0; i < detectedItems.length; i++) {
@@ -935,10 +953,9 @@ async function handleIncomingFiles(fileList) {
       }
       if (detectedItems.length > 1) {
         const cats = detectedItems.map(it => it.subCategory || it.category).join('、');
-        multiSummaries.push(`已从图片智能拆出 ${detectedItems.length} 件单品（${cats}）`);
+        const sec = res.elapsedMs ? ` · ${(res.elapsedMs / 1000).toFixed(1)}s` : '';
+        multiSummaries.push(`已拆出 ${detectedItems.length} 件单品（${cats}）${sec}`);
       }
-    } catch {
-      showToast(`「${file.name}」读取失败，已跳过`, 'error');
     }
   }
 
@@ -2326,12 +2343,12 @@ function renderUploadModal() {
             </div>
 
             <div class="p-3 rounded-xl bg-[var(--content,var(--background))] border border-dashed border-[var(--border)] text-center text-xs text-[var(--muted-foreground)]">
-              支持单件平铺照与全身穿搭/对镜自拍照：启用 Gemini 后可自动拆出同图全部单品（如 T 恤、牛仔裤、鞋子），并逐件精准定位与智能抠图。
+              支持单件平铺照与全身穿搭/对镜自拍照：启用 Gemini 后自动极速拆出全部单品（如 T 恤、牛仔裤、鞋子）并精准单品裁切。
             </div>
 
             <!-- One-click Pixel Sample Recognition Tests -->
             <div class="space-y-2">
-              <div class="text-xs text-[var(--muted-foreground)]">没有现成照片？点击下方内置样本，立即体验真实像素识别与自动抠图：</div>
+              <div class="text-xs text-[var(--muted-foreground)]">没有现成照片？点击下方内置样本，立即体验自动识别入库：</div>
               <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 ${SAMPLE_DROP_PRESETS.map(p => `
                   <button type="button" class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] hover:border-[var(--primary)] text-left transition-colors" data-action="recognize-sample" data-key="${uiEsc(p.key)}">
@@ -2344,7 +2361,7 @@ function renderUploadModal() {
 
             ${u.analyzing ? `
               <div class="p-6 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-center space-y-2">
-                <div class="text-sm font-medium text-[var(--primary)]">正在识别图片中的全部服饰单品、精准定位并智能抠图...</div>
+                <div class="text-sm font-medium text-[var(--primary)]">正在极速识别全部单品并自动裁切...</div>
               </div>
             ` : ''}
 
@@ -2363,21 +2380,14 @@ function renderUploadModal() {
                 ${u.drafts.map((d, idx) => `
                   <div class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] grid grid-cols-1 sm:grid-cols-12 gap-3.5">
                     <div class="sm:col-span-4 space-y-2">
-                      <div class="relative aspect-[4/5] studio-frame ${d.useCutout ? 'cutout-checker' : ''} rounded-xl overflow-hidden flex items-center justify-center p-2">
-                        <img src="${uiEsc(d.useCutout ? d.cutoutDataUrl : d.imageDataUrl)}" alt="${uiEsc(d.name)}" class="max-h-full max-w-full object-contain" />
+                      <div class="relative aspect-[4/5] studio-frame rounded-xl overflow-hidden flex items-center justify-center p-2">
+                        <img src="${uiEsc(d.imageDataUrl)}" alt="${uiEsc(d.name)}" class="max-h-full max-w-full object-contain rounded-lg" />
                         <span class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--success)] tabular-nums">置信度 ${d.confidence}%</span>
                         ${d.sourceGroupSize > 1 ? `<span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)]">同图拆出 ${d.sourceIndex}/${d.sourceGroupSize}</span>` : ''}
                       </div>
-                      ${d.cutoutReliable ? `
-                        <div class="flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5">
-                          <button type="button" class="flex-1 py-1 rounded text-xs ${d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="1">智能抠图</button>
-                          <button type="button" class="flex-1 py-1 rounded text-xs ${!d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="0">${d.croppedFromOutfit ? '单品裁切' : '原图'}</button>
-                        </div>
-                      ` : `
-                        <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
-                          ${d.croppedFromOutfit ? '已自动精准裁切单品' : '复杂背景 · 已保留原图'}
-                        </div>
-                      `}
+                      <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+                        ${d.croppedFromOutfit ? '单品裁切' : '原图展示'}
+                      </div>
                     </div>
 
                     <div class="sm:col-span-8 space-y-2.5">
