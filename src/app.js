@@ -232,6 +232,7 @@ let dragDepth = 0;
 let toastTimer = null;
 let cloudSyncTimer = null;
 let syncInFlight = false;
+let syncInFlightPromise = null;
 let pendingResync = false;
 const hydratingPaths = new Set();
 
@@ -335,8 +336,21 @@ async function hydrateMissingCloudImages() {
 async function runCloudSync(manual = false) {
   const cfg = appState.syncConfig;
   if (!cfg?.enabled || !cfg?.token || !cfg?.owner || !cfg?.repo) return false;
+  if (cloudSyncTimer) {
+    clearTimeout(cloudSyncTimer);
+    cloudSyncTimer = null;
+  }
   if (syncInFlight) {
     pendingResync = true;
+    if (manual && syncInFlightPromise) {
+      await syncInFlightPromise.catch(() => false);
+      if (cloudSyncTimer) {
+        clearTimeout(cloudSyncTimer);
+        cloudSyncTimer = null;
+      }
+      pendingResync = false;
+      return runCloudSync(true);
+    }
     return false;
   }
 
@@ -344,51 +358,57 @@ async function runCloudSync(manual = false) {
   appState.syncState = { status: 'syncing', message: '同步中…', detail: '' };
   render();
 
-  try {
-    const res = await syncWithGitHub(
-      {
-        items: appState.items,
-        outfits: appState.outfits,
-        deletedIds: appState.deletedIds,
-        updatedAt: appState.updatedAt,
-      },
-      cfg,
-      { get: getCachedImage, set: setCachedImage }
-    );
+  const execPromise = (async () => {
+    try {
+      const res = await syncWithGitHub(
+        {
+          items: appState.items,
+          outfits: appState.outfits,
+          deletedIds: appState.deletedIds,
+          updatedAt: appState.updatedAt,
+        },
+        cfg,
+        { get: getCachedImage, set: setCachedImage }
+      );
 
-    // Preserve in-memory cached imageDataUrl on merged items where available
-    const memImgMap = new Map(appState.items.filter(i => i.imageDataUrl).map(i => [i.id, { img: i.imageDataUrl, cut: i.cutoutDataUrl }]));
-    appState.items = res.merged.items.map(it => {
-      const mem = memImgMap.get(it.id);
-      if (mem && !it.imageDataUrl) {
-        return { ...it, imageDataUrl: mem.img, cutoutDataUrl: it.cutoutDataUrl || mem.cut };
+      // Preserve in-memory cached imageDataUrl on merged items where available
+      const memImgMap = new Map(appState.items.filter(i => i.imageDataUrl).map(i => [i.id, { img: i.imageDataUrl, cut: i.cutoutDataUrl }]));
+      appState.items = res.merged.items.map(it => {
+        const mem = memImgMap.get(it.id);
+        if (mem && !it.imageDataUrl) {
+          return { ...it, imageDataUrl: mem.img, cutoutDataUrl: it.cutoutDataUrl || mem.cut };
+        }
+        return it;
+      });
+      appState.outfits = res.merged.outfits;
+      appState.deletedIds = res.merged.deletedIds || {};
+      appState.updatedAt = res.merged.updatedAt;
+      appState.syncConfig.lastSha = res.sha || appState.syncConfig.lastSha;
+      appState.syncConfig.lastSyncedAt = res.syncedAt;
+      appState.syncState = { status: 'synced', message: '已同步', detail: '' };
+
+      persistState(false);
+      render();
+      hydrateMissingCloudImages();
+      if (manual) showToast('云端双向同步完成');
+      return true;
+    } catch (err) {
+      appState.syncState = { status: 'error', message: '同步异常', detail: err?.message || '同步失败' };
+      render();
+      if (manual) showToast(err?.message || '云端同步失败', 'error');
+      return false;
+    } finally {
+      syncInFlight = false;
+      syncInFlightPromise = null;
+      if (pendingResync) {
+        pendingResync = false;
+        scheduleCloudSync();
       }
-      return it;
-    });
-    appState.outfits = res.merged.outfits;
-    appState.deletedIds = res.merged.deletedIds || {};
-    appState.updatedAt = res.merged.updatedAt;
-    appState.syncConfig.lastSha = res.sha || appState.syncConfig.lastSha;
-    appState.syncConfig.lastSyncedAt = res.syncedAt;
-    appState.syncState = { status: 'synced', message: '已同步', detail: '' };
-
-    persistState(false);
-    render();
-    hydrateMissingCloudImages();
-    if (manual) showToast('云端双向同步完成');
-    return true;
-  } catch (err) {
-    appState.syncState = { status: 'error', message: '同步异常', detail: err?.message || '同步失败' };
-    render();
-    if (manual) showToast(err?.message || '云端同步失败', 'error');
-    return false;
-  } finally {
-    syncInFlight = false;
-    if (pendingResync) {
-      pendingResync = false;
-      scheduleCloudSync();
     }
-  }
+  })();
+
+  syncInFlightPromise = execPromise;
+  return execPromise;
 }
 
 async function handleTestGitHubConnectionFromModal() {

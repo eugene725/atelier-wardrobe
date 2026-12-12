@@ -13,7 +13,7 @@ import {
 } from '../src/ai-engine.js';
 import { encodeQrMatrix } from '../src/qrcode.js';
 import { parseNotionCsvAndTsv } from '../src/notion-importer.js';
-import { mergeWardrobeStates, buildPairingUrl, consumePairingHash } from '../src/github-sync.js';
+import { mergeWardrobeStates, buildPairingUrl, consumePairingHash, syncWithGitHub } from '../src/github-sync.js';
 
 function createCanvasBuffer(w, h, bgRgb) {
   const data = new Uint8ClampedArray(w * h * 4);
@@ -470,4 +470,81 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: QR pairing URL embeds & decodes Gemini config cleanly');
 }
 
-console.log('\nALL 17 TESTS PASSED!');
+// 18. GitHub Sync Cache-Busting, 409 Conflict Recovery & No-Op Commit Skip
+{
+  const origFetch = globalThis.fetch;
+  let getCount = 0;
+  let putCount = 0;
+  const remoteShas = ['sha_v1', 'sha_v2', 'sha_v3'];
+  const remoteBase = {
+    schemaVersion: 2,
+    updatedAt: '2026-12-12T10:00:00.000Z',
+    items: [{ id: 'item_remote_1', name: '米白风衣', createdAt: '2026-12-12T09:00:00.000Z', updatedAt: '2026-12-12T10:00:00.000Z' }],
+    outfits: [],
+    deletedIds: {},
+  };
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    assert.equal(opts.cache, 'no-store', 'GitHub API fetch must disable browser cache');
+    if (!opts.method || opts.method === 'GET') {
+      assert.ok(u.includes('&_t='), 'GET wardrobe.json must carry cache-busting timestamp');
+      const sha = remoteShas[Math.min(getCount, remoteShas.length - 1)];
+      getCount++;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            sha,
+            content: Buffer.from(JSON.stringify(remoteBase)).toString('base64'),
+          };
+        },
+      };
+    }
+    putCount++;
+    // Simulate two 409 conflicts before succeeding on the 3rd attempt
+    if (putCount <= 2) {
+      return {
+        ok: false,
+        status: 409,
+        async json() { return { message: 'wardrobe.json does not match sha' }; },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() { return { content: { sha: 'sha_v4' } }; },
+    };
+  };
+  try {
+    const syncCfg = { enabled: true, owner: 'eugene725', repo: 'atelier-wardrobe-data', branch: 'main', token: 'demo_pat' };
+    // Case A: local has a new item -> should retry past two 409s and succeed on 3rd PUT
+    const res = await syncWithGitHub(
+      {
+        items: [{ id: 'item_local_2', name: '焦糖羊绒衫', createdAt: '2026-12-12T11:00:00.000Z', updatedAt: '2026-12-12T11:00:00.000Z' }],
+        outfits: [],
+        deletedIds: {},
+      },
+      syncCfg
+    );
+    assert.equal(res.status, 'synced');
+    assert.equal(res.sha, 'sha_v4');
+    assert.equal(putCount, 3);
+    assert.equal(getCount, 3);
+    assert.equal(res.merged.items.length, 2);
+
+    // Case B: local matches remote exactly -> should skip redundant PUT completely
+    const prevPuts = putCount;
+    const noopRes = await syncWithGitHub(
+      { items: remoteBase.items, outfits: [], deletedIds: {} },
+      syncCfg
+    );
+    assert.equal(noopRes.status, 'synced');
+    assert.equal(putCount, prevPuts, 'Unchanged state should not issue a redundant PUT commit');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log('PASS: GitHub sync cache-busting, multi-409 recovery & no-op commit skip');
+}
+
+console.log('\nALL 18 TESTS PASSED!');

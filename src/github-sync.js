@@ -208,6 +208,7 @@ async function ghApiFetch(syncConfig, path, options = {}) {
   }
   const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${path}`;
   const res = await fetch(url, {
+    cache: 'no-store',
     ...options,
     headers: {
       Accept: 'application/vnd.github+json',
@@ -218,6 +219,10 @@ async function ghApiFetch(syncConfig, path, options = {}) {
     },
   });
   return res;
+}
+
+function sleepSyncMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function testGitHubConnection(syncConfig) {
@@ -235,9 +240,10 @@ export async function testGitHubConnection(syncConfig) {
   };
 }
 
-async function getRemoteFile(syncConfig, filePath) {
+async function getRemoteFile(syncConfig, filePath, bypassCache = true) {
   const branch = (syncConfig.branch || 'main').trim();
-  const res = await ghApiFetch(syncConfig, `contents/${filePath}?ref=${encodeURIComponent(branch)}`);
+  const bust = bypassCache ? `&_t=${Date.now()}_${Math.random().toString(36).slice(2, 6)}` : '';
+  const res = await ghApiFetch(syncConfig, `contents/${filePath}?ref=${encodeURIComponent(branch)}${bust}`);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`读取远端 ${filePath} 失败 (${res.status})`);
   return await res.json();
@@ -247,7 +253,7 @@ async function putRemoteFile(syncConfig, filePath, base64Content, message, known
   const branch = (syncConfig.branch || 'main').trim();
   let sha = knownSha;
   if (!sha) {
-    const existing = await getRemoteFile(syncConfig, filePath);
+    const existing = await getRemoteFile(syncConfig, filePath, true);
     if (existing && existing.sha) sha = existing.sha;
   }
   const body = {
@@ -263,10 +269,25 @@ async function putRemoteFile(syncConfig, filePath, base64Content, message, known
   return res;
 }
 
+async function putRemoteFileWithRetry(syncConfig, filePath, base64Content, message, maxAttempts = 3) {
+  let lastRes = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const res = await putRemoteFile(syncConfig, filePath, base64Content, message, '');
+    if (res.ok) return res;
+    lastRes = res;
+    if ((res.status === 409 || res.status === 422) && attempt < maxAttempts - 1) {
+      await sleepSyncMs(220 * (attempt + 1) + Math.floor(Math.random() * 140));
+      continue;
+    }
+    break;
+  }
+  return lastRes;
+}
+
 export async function fetchPrivateImageAsDataUrl(syncConfig, imagePath) {
   if (!imagePath || !syncConfig?.token) return '';
   try {
-    const file = await getRemoteFile(syncConfig, imagePath);
+    const file = await getRemoteFile(syncConfig, imagePath, false);
     if (!file) return '';
     if (file.content) {
       const clean = file.content.replace(/\s+/g, '');
@@ -295,6 +316,26 @@ export async function fetchPrivateImageAsDataUrl(syncConfig, imagePath) {
   return '';
 }
 
+function canonicalizeObj(val) {
+  if (Array.isArray(val)) return val.map(canonicalizeObj);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      if (val[k] !== undefined) out[k] = canonicalizeObj(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+function stableCloudFingerprint(state) {
+  if (!state) return '';
+  const normItems = (state.items || []).map(it => canonicalizeObj({ ...it, wearCount: it?.wearCount || 0 }));
+  const normOutfits = (state.outfits || []).map(o => canonicalizeObj({ ...o, wearCount: o?.wearCount || 0 }));
+  const normDeleted = canonicalizeObj(state.deletedIds || {});
+  return JSON.stringify({ items: normItems, outfits: normOutfits, deletedIds: normDeleted });
+}
+
 export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
   if (!syncConfig || !syncConfig.enabled || !syncConfig.token) {
     return { status: 'disabled', merged: localState };
@@ -308,18 +349,22 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
       const path = `images/${copy.id}.png`;
       const b64 = dataUrlToBase64Body(copy.imageDataUrl);
       if (b64) {
-        await putRemoteFile(syncConfig, path, b64, `sync: upload image ${copy.id}`);
-        copy.imagePath = path;
-        if (imageCacheOps?.set) await imageCacheOps.set(path, copy.imageDataUrl);
+        const upRes = await putRemoteFileWithRetry(syncConfig, path, b64, `sync: upload image ${copy.id}`);
+        if (upRes && upRes.ok) {
+          copy.imagePath = path;
+          if (imageCacheOps?.set) await imageCacheOps.set(path, copy.imageDataUrl);
+        }
       }
     }
     if (copy.cutoutDataUrl && copy.cutoutDataUrl !== copy.imageDataUrl && !copy.cutoutPath) {
       const cPath = `images/${copy.id}_cutout.png`;
       const b64 = dataUrlToBase64Body(copy.cutoutDataUrl);
       if (b64) {
-        await putRemoteFile(syncConfig, cPath, b64, `sync: upload cutout ${copy.id}`);
-        copy.cutoutPath = cPath;
-        if (imageCacheOps?.set) await imageCacheOps.set(cPath, copy.cutoutDataUrl);
+        const upRes = await putRemoteFileWithRetry(syncConfig, cPath, b64, `sync: upload cutout ${copy.id}`);
+        if (upRes && upRes.ok) {
+          copy.cutoutPath = cPath;
+          if (imageCacheOps?.set) await imageCacheOps.set(cPath, copy.cutoutDataUrl);
+        }
       }
     }
     itemsPrepared.push(copy);
@@ -332,9 +377,26 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
     return clean;
   });
 
-  // 2. Pull remote wardrobe.json -> merge -> push with 409 retry
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const remoteFile = await getRemoteFile(syncConfig, 'wardrobe.json');
+  const hydrateMergedItems = async (items) => Promise.all(items.map(async (it) => {
+    const localMatch = itemsPrepared.find(x => x.id === it.id);
+    const out = { ...it };
+    if (!out.imageDataUrl && localMatch?.imageDataUrl) out.imageDataUrl = localMatch.imageDataUrl;
+    if (!out.cutoutDataUrl && localMatch?.cutoutDataUrl) out.cutoutDataUrl = localMatch.cutoutDataUrl;
+    if (!out.imageDataUrl && out.imagePath && imageCacheOps?.get) {
+      const cached = await imageCacheOps.get(out.imagePath);
+      if (cached) out.imageDataUrl = cached;
+    }
+    if (!out.cutoutDataUrl && out.cutoutPath && imageCacheOps?.get) {
+      const cachedC = await imageCacheOps.get(out.cutoutPath);
+      if (cachedC) out.cutoutDataUrl = cachedC;
+    }
+    return out;
+  }));
+
+  // 2. Pull fresh remote wardrobe.json -> merge -> skip if unchanged, else push with 4x 409/422 retry
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const remoteFile = await getRemoteFile(syncConfig, 'wardrobe.json', true);
     let remoteState = null;
     let remoteSha = '';
     if (remoteFile && remoteFile.content) {
@@ -351,13 +413,31 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
       remoteState
     );
 
-    const cloudPayload = JSON.stringify({
+    const cloudItems = stripBase64ForCloud(merged.items);
+    const cloudDoc = {
       schemaVersion: 2,
       updatedAt: merged.updatedAt,
-      items: stripBase64ForCloud(merged.items),
+      items: cloudItems,
       outfits: merged.outfits,
       deletedIds: merged.deletedIds,
-    }, null, 2);
+    };
+
+    // If cloud already matches merged state exactly, skip redundant commit to avoid unnecessary 409s
+    if (remoteState && stableCloudFingerprint(remoteState) === stableCloudFingerprint(cloudDoc)) {
+      const hydratedItems = await hydrateMergedItems(merged.items);
+      return {
+        status: 'synced',
+        sha: remoteSha,
+        syncedAt: new Date().toISOString(),
+        merged: {
+          ...merged,
+          updatedAt: remoteState.updatedAt || merged.updatedAt,
+          items: hydratedItems,
+        },
+      };
+    }
+
+    const cloudPayload = JSON.stringify(cloudDoc, null, 2);
 
     const putRes = await putRemoteFile(
       syncConfig,
@@ -367,30 +447,22 @@ export async function syncWithGitHub(localState, syncConfig, imageCacheOps) {
       remoteSha
     );
 
-    if (putRes.status === 409 && attempt === 0) {
-      continue; // Retry after re-pulling latest remote SHA
+    if ((putRes.status === 409 || putRes.status === 422) && attempt < maxAttempts - 1) {
+      await sleepSyncMs(250 * (attempt + 1) + Math.floor(Math.random() * 160));
+      continue; // Re-pull fresh remote SHA & re-merge
     }
     if (!putRes.ok) {
-      throw new Error(`同步到 GitHub 失败 (${putRes.status})`);
+      let detail = '';
+      try {
+        const errJson = await putRes.json();
+        if (errJson?.message) detail = `：${errJson.message.slice(0, 80)}`;
+      } catch {
+        // ignore
+      }
+      throw new Error(`同步到 GitHub 失败 (${putRes.status})${detail}`);
     }
     const putJson = await putRes.json();
-
-    // Hydrate local imageDataUrl from local preparation or imageCache
-    const hydratedItems = await Promise.all(merged.items.map(async (it) => {
-      const localMatch = itemsPrepared.find(x => x.id === it.id);
-      const out = { ...it };
-      if (!out.imageDataUrl && localMatch?.imageDataUrl) out.imageDataUrl = localMatch.imageDataUrl;
-      if (!out.cutoutDataUrl && localMatch?.cutoutDataUrl) out.cutoutDataUrl = localMatch.cutoutDataUrl;
-      if (!out.imageDataUrl && out.imagePath && imageCacheOps?.get) {
-        const cached = await imageCacheOps.get(out.imagePath);
-        if (cached) out.imageDataUrl = cached;
-      }
-      if (!out.cutoutDataUrl && out.cutoutPath && imageCacheOps?.get) {
-        const cachedC = await imageCacheOps.get(out.cutoutPath);
-        if (cachedC) out.cutoutDataUrl = cachedC;
-      }
-      return out;
-    }));
+    const hydratedItems = await hydrateMergedItems(merged.items);
 
     return {
       status: 'synced',
