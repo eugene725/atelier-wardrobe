@@ -1,0 +1,25 @@
+{
+  "name": "素衣阁 · 智能电子衣橱",
+  "short_name": "素衣阁",
+  "description": "简洁高效的智能电子衣橱 · 多维分组、双向关联、拖入自动识图、内置 AI 造型引擎与 GitHub 私有云端同步",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FAF8F4",
+  "theme_color": "#FAF8F4",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
