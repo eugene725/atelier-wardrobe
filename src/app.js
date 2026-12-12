@@ -1,7 +1,7 @@
 import { renderGarmentDataUrl, SAMPLE_DROP_PRESETS, renderSampleDropImage } from './garment-art.js';
 import { CATEGORIES, SEASONS, COLOR_FAMILIES, STYLES, OCCASIONS, STARTER_ITEMS, STARTER_OUTFITS } from './starter-data.js';
 import { analyzeImagePixels, buildCutoutDataUrl, recognizeImageFile, matchNamedColor } from './vision-engine.js';
-import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist } from './ai-engine.js';
+import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, DEFAULT_AI_CONFIG, GEMINI_MODEL_PRESETS, testAiConnection } from './ai-engine.js';
 import { loadWardrobeState, saveWardrobeState, triggerBackupDownload, parseBackupFile, getCachedImage, setCachedImage } from './storage.js';
 import { renderQrToCanvas } from './qrcode.js';
 import { DEFAULT_SYNC_CONFIG, PUBLIC_APP_URL, buildPairingUrl, consumePairingHash, testGitHubConnection, fetchPrivateImageAsDataUrl, syncWithGitHub } from './github-sync.js';
@@ -108,7 +108,7 @@ const appState = {
   starterPurgedV1: false,
   updatedAt: '',
   themeMode: 'auto',
-  apiConfig: { enabled: false, provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', apiKey: '' },
+  apiConfig: { ...DEFAULT_AI_CONFIG },
   syncConfig: { ...DEFAULT_SYNC_CONFIG },
   syncState: { status: 'idle', message: '仅本地', detail: '' },
   activeTab: 'items', // items | outfits | studio | ai
@@ -217,6 +217,9 @@ const appState = {
     confirmReset: false,
     testStatus: '',
     testBusy: false,
+    aiTestStatus: '',
+    aiTestBusy: false,
+    includeAiInQr: true,
     pairingUrl: '',
   },
 
@@ -263,6 +266,21 @@ function getSyncDraftConfigFromDom() {
     repo: String(form.elements.repo?.value || appState.syncConfig.repo).trim(),
     branch: String(form.elements.branch?.value || appState.syncConfig.branch || 'main').trim(),
     token: String(form.elements.token?.value || '').trim(),
+  };
+}
+
+function getAiDraftConfigFromDom() {
+  const form = typeof document !== 'undefined' ? document.getElementById('api-settings-form') : null;
+  if (!form) return appState.apiConfig;
+  const provider = String(form.elements.provider?.value || appState.apiConfig.provider || 'gemini').trim();
+  const defaultModel = provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini';
+  return {
+    ...appState.apiConfig,
+    enabled: Boolean(form.elements.enabled?.checked),
+    provider,
+    model: String(form.elements.model?.value || defaultModel).trim() || defaultModel,
+    baseUrl: String(form.elements.baseUrl?.value || '').trim(),
+    apiKey: String(form.elements.apiKey?.value || '').trim(),
   };
 }
 
@@ -390,17 +408,44 @@ async function handleTestGitHubConnectionFromModal() {
   }
 }
 
+async function handleTestAiConnectionFromModal() {
+  const draft = getAiDraftConfigFromDom();
+  appState.apiConfig = { ...appState.apiConfig, ...draft };
+  if (!draft.apiKey) {
+    appState.settingsModal.aiTestStatus = 'err:请先粘贴你的 Gemini API Key（以 AIza 开头）';
+    render();
+    return;
+  }
+  appState.settingsModal.aiTestBusy = true;
+  appState.settingsModal.aiTestStatus = `info:正在测试 ${draft.provider === 'gemini' ? 'Google Gemini' : 'AI'} 模型（${draft.model}）连通性…`;
+  render();
+  try {
+    const info = await testAiConnection(draft);
+    appState.apiConfig = { ...appState.apiConfig, ...draft, enabled: true };
+    persistState(false);
+    appState.settingsModal.aiTestStatus = `ok:连接成功！已启用 ${info.provider === 'gemini' ? 'Google Gemini' : 'AI'}（${info.model} · 响应 ${info.latencyMs}ms），拍照识图与 AI 造型顾问现已升级生效。`;
+  } catch (err) {
+    appState.settingsModal.aiTestStatus = `err:${err?.message || '模型连接测试失败，请检查 API Key 或网络代理'}`;
+  } finally {
+    appState.settingsModal.aiTestBusy = false;
+    render();
+  }
+}
+
 async function handleCopyPairingUrlFromModal() {
   const cfg = getSyncDraftConfigFromDom();
   if (!cfg.token) {
     showToast('请先输入 Fine-Grained Token 再生成配对链接', 'warning');
     return;
   }
-  const url = buildPairingUrl(cfg, getPairingBaseUrl());
+  const aiCfg = appState.settingsModal.includeAiInQr ? getAiDraftConfigFromDom() : null;
+  const url = buildPairingUrl(cfg, getPairingBaseUrl(), aiCfg);
   appState.settingsModal.pairingUrl = url;
   try {
     await navigator.clipboard.writeText(url);
-    showToast('已复制手机配对链接！发送到微信/备忘录或直接手机打开即可免填同步');
+    showToast(aiCfg?.enabled && aiCfg?.apiKey
+      ? '已复制手机配对链接（含云端同步 + Gemini 配置）！'
+      : '已复制手机配对链接！发送到微信/备忘录或直接手机打开即可免填同步');
   } catch {
     showToast('已生成配对链接，请直接用手机扫描上方二维码', 'info');
   }
@@ -1509,6 +1554,8 @@ function renderAiView() {
             <div class="flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}">
               <div class="max-w-[90%] sm:max-w-[80%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed space-y-2.5 ${msg.role === 'user' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'bg-[var(--content,var(--background))] border border-[var(--border)] text-[var(--foreground)]'}">
                 <div class="whitespace-pre-wrap">${uiEsc(msg.text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')}</div>
+                ${msg.aiModel ? `<div class="text-[11px] text-[var(--success)] font-medium">✦ 由 ${uiEsc(msg.aiModel)} 生成</div>` : ''}
+                ${msg.aiError ? `<div class="text-[11px] text-[var(--warning)]">外部模型暂未响应（${uiEsc(msg.aiError)}），已使用本地引擎回答</div>` : ''}
                 ${(msg.outfits || []).length > 0 ? `
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                     ${msg.outfits.map((o, oIdx) => `
@@ -1775,12 +1822,40 @@ function renderAiView() {
 
   return `
     <div class="space-y-4">
-      <div class="flex items-center gap-1.5 overflow-x-auto pb-1">
-        ${subNav.map(([key, label]) => `
-          <button type="button" class="chip-btn ${sub === key ? 'is-active' : ''}" data-action="ai-subtab" data-val="${key}">${label}</button>
-        `).join('')}
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5 overflow-x-auto pb-1">
+          ${subNav.map(([key, label]) => `
+            <button type="button" class="chip-btn ${sub === key ? 'is-active' : ''}" data-action="ai-subtab" data-val="${key}">${label}</button>
+          `).join('')}
+        </div>
+        ${renderAiStatusBanner(true)}
       </div>
       ${bodyHtml}
+    </div>
+  `;
+}
+
+function renderAiStatusBanner(compact = false) {
+  const cfg = appState.apiConfig || {};
+  const active = Boolean(cfg.enabled && cfg.apiKey);
+  const label = active
+    ? `${cfg.provider === 'gemini' ? 'Gemini' : 'AI'} 已启用 · ${cfg.model || 'gemini-2.5-flash'}`
+    : '当前为本地引擎 · 点击配置 Gemini Key 解锁高精度识图与对话';
+  if (compact) {
+    return `
+      <button type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border transition-colors ${active ? 'border-[var(--success)] text-[var(--success)] bg-[var(--card)]' : 'border-[var(--border)] text-[var(--muted-foreground)] bg-[var(--card)] hover:border-[var(--primary)] hover:text-[var(--foreground)]'}" data-action="open-gemini-settings">
+        <span class="w-1.5 h-1.5 rounded-full ${active ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}"></span>
+        <span>${uiEsc(active ? `${cfg.provider === 'gemini' ? 'Gemini' : 'AI'} · ${cfg.model || 'gemini-2.5-flash'}` : '配置 Gemini Key')}</span>
+      </button>
+    `;
+  }
+  return `
+    <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs ${active ? 'border-[var(--success)] bg-[var(--content,var(--background))] text-[var(--foreground)]' : 'border-[var(--border)] bg-[var(--content,var(--background))] text-[var(--muted-foreground)]'}">
+      <div class="flex items-center gap-2">
+        <span class="w-2 h-2 rounded-full shrink-0 ${active ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}"></span>
+        <span>${uiEsc(label)}</span>
+      </div>
+      <button type="button" class="text-[var(--link)] hover:underline font-medium shrink-0" data-action="open-gemini-settings">${active ? '修改 Gemini 配置' : '去配置 Gemini →'}</button>
     </div>
   `;
 }
@@ -2100,6 +2175,7 @@ function renderUploadModal() {
 
         ${activeSubTab === 'photo' ? `
           <div class="space-y-4">
+            ${renderAiStatusBanner(false)}
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <label class="flex items-center justify-center gap-2 rounded-xl p-3.5 bg-[var(--primary)] text-[var(--primary-foreground)] font-medium text-xs cursor-pointer touch-target">
                 <input id="modal-camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
@@ -2364,34 +2440,105 @@ function renderUploadModal() {
   `;
 }
 
+function formatSettingsStatusBox(st) {
+  if (!st) return '';
+  const colonIdx = st.indexOf(':');
+  const level = colonIdx > 0 ? st.slice(0, colonIdx) : 'info';
+  const msg = colonIdx > 0 ? st.slice(colonIdx + 1) : st;
+  const cls = level === 'ok'
+    ? 'border-[var(--success)] text-[var(--success)] bg-[var(--card)]'
+    : (level === 'err'
+      ? 'border-[var(--error)] text-[var(--error)] bg-[var(--card)]'
+      : 'border-[var(--primary)] text-[var(--foreground)] bg-[var(--card)]');
+  return `<div class="p-2.5 rounded-xl border text-xs leading-relaxed ${cls}">${uiEsc(msg)}</div>`;
+}
+
 function renderSettingsModal() {
   if (!appState.settingsModal.open) return '';
   const cfg = appState.apiConfig;
   const sc = appState.syncConfig;
-  const st = appState.settingsModal.testStatus || '';
-  let statusBoxHtml = '';
-  if (st) {
-    const colonIdx = st.indexOf(':');
-    const level = colonIdx > 0 ? st.slice(0, colonIdx) : 'info';
-    const msg = colonIdx > 0 ? st.slice(colonIdx + 1) : st;
-    const cls = level === 'ok'
-      ? 'border-[var(--success)] text-[var(--success)] bg-[var(--content,var(--background))]'
-      : (level === 'err'
-        ? 'border-[var(--error)] text-[var(--error)] bg-[var(--content,var(--background))]'
-        : 'border-[var(--primary)] text-[var(--foreground)] bg-[var(--content,var(--background))]');
-    statusBoxHtml = `<div class="p-2.5 rounded-xl border text-xs leading-relaxed ${cls}">${uiEsc(msg)}</div>`;
-  }
+  const isGemini = (cfg.provider || 'gemini') === 'gemini';
+  const statusBoxHtml = formatSettingsStatusBox(appState.settingsModal.testStatus || '');
+  const aiStatusBoxHtml = formatSettingsStatusBox(appState.settingsModal.aiTestStatus || '');
 
   return `
     <div class="modal-backdrop">
       <div class="fixed inset-0" data-action="close-settings" aria-hidden="true"></div>
       <div class="modal-scroll relative z-10 w-full max-w-xl max-h-[90vh] overflow-y-auto bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 sm:p-5 space-y-4">
         <div class="flex items-center justify-between pb-3 border-b border-[var(--border)]">
-          <h2 class="text-base font-semibold text-[var(--foreground)]">云端同步、手机配对与衣橱设置</h2>
+          <h2 class="text-base font-semibold text-[var(--foreground)]">Gemini 模型、云端同步与衣橱设置</h2>
           <button type="button" class="p-1.5 rounded-lg hover:bg-[var(--content,var(--background))]" data-action="close-settings">${ICONS.close}</button>
         </div>
 
-        <!-- Highlighted Section: GitHub Private Repo Sync & QR Pairing -->
+        <!-- Highlighted Section 1: Google Gemini Multimodal AI -->
+        <section id="gemini-settings-section" class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-semibold text-[var(--foreground)] flex items-center gap-1.5">
+                ${ICONS.sparkles}
+                <span>Google Gemini 多模态模型（高精度拍照识图 + AI 造型顾问）</span>
+              </h3>
+              <p class="text-xs text-[var(--muted-foreground)] mt-0.5">API Key 仅保存在你的本机浏览器（绝不写入公开仓库），可随下方手机配对码一键带到手机</p>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs space-y-1 text-[var(--muted-foreground)]">
+            <div class="flex items-center justify-between gap-2">
+              <strong class="text-[var(--foreground)]">快速配置 Gemini API Key：</strong>
+              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="text-[var(--link)] hover:underline font-medium shrink-0">去 Google AI Studio 获取 Key →</a>
+            </div>
+            <div>1. 在 Google AI Studio 点击 <strong>Create API Key</strong>，复制以 <code class="px-1 rounded bg-[var(--content,var(--background))]">AIza</code> 开头的密钥。</div>
+            <div>2. 粘贴到下方后点击 <strong>测试连接</strong>（会自动验证并开启 Gemini），即可在拍照入库与造型对话中生效。</div>
+          </div>
+
+          <form id="api-settings-form" class="space-y-2.5">
+            <label class="flex items-center justify-between p-2 rounded-xl bg-[var(--card)] border border-[var(--border)] cursor-pointer">
+              <span class="text-xs font-medium text-[var(--foreground)]">启用外部多模态大模型（未启用或失败时自动回退本地引擎）</span>
+              <input name="enabled" type="checkbox" ${cfg.enabled ? 'checked' : ''} class="accent-[var(--primary)] w-4 h-4" />
+            </label>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label class="text-xs text-[var(--muted-foreground)] space-y-1">
+                <span>接口类型</span>
+                <select name="provider" class="field-input text-xs" data-action="ai-provider-change">
+                  <option value="gemini" ${isGemini ? 'selected' : ''}>Google Gemini（推荐）</option>
+                  <option value="openai" ${!isGemini ? 'selected' : ''}>OpenAI / 兼容接口</option>
+                </select>
+              </label>
+              <label class="text-xs text-[var(--muted-foreground)] space-y-1">
+                <span>模型名称</span>
+                <input name="model" type="text" value="${uiEsc(cfg.model || (isGemini ? 'gemini-2.5-flash' : 'gpt-4o-mini'))}" class="field-input text-xs" placeholder="${isGemini ? 'gemini-2.5-flash' : 'gpt-4o-mini'}" />
+              </label>
+            </div>
+
+            ${isGemini ? `
+              <div class="flex flex-wrap gap-1.5">
+                ${GEMINI_MODEL_PRESETS.map(p => `
+                  <button type="button" class="chip-btn ${(cfg.model || 'gemini-2.5-flash') === p.id ? 'is-active' : ''}" data-action="select-gemini-model" data-val="${uiEsc(p.id)}">${uiEsc(p.id)}</button>
+                `).join('')}
+              </div>
+            ` : ''}
+
+            <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
+              <span>${isGemini ? 'Gemini API Key（仅存本机浏览器）' : 'API Key（仅存本机浏览器）'}</span>
+              <input name="apiKey" type="password" autocomplete="off" value="${uiEsc(cfg.apiKey)}" class="field-input text-xs" placeholder="${isGemini ? 'AIzaSy...' : 'sk-...'}" />
+            </label>
+
+            <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
+              <span>${isGemini ? '自定义反向代理地址（可选，留空直连 Google 官方 API）' : 'API Base URL（OpenAI 兼容接口地址）'}</span>
+              <input name="baseUrl" type="url" value="${uiEsc(cfg.baseUrl)}" class="field-input text-xs" placeholder="${isGemini ? 'https://generativelanguage.googleapis.com' : 'https://api.openai.com/v1'}" />
+            </label>
+
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              <button type="button" id="btn-test-ai" class="btn-secondary touch-target" data-action="test-ai-config" ${appState.settingsModal.aiTestBusy ? 'disabled' : ''}>${appState.settingsModal.aiTestBusy ? '测试中…' : '测试连接'}</button>
+              <button type="submit" id="btn-save-ai" class="btn-primary touch-target" ${appState.settingsModal.aiTestBusy ? 'disabled' : ''}>保存 AI 设置</button>
+            </div>
+          </form>
+
+          ${aiStatusBoxHtml}
+        </section>
+
+        <!-- Highlighted Section 2: GitHub Private Repo Sync & QR Pairing -->
         <section class="p-3.5 rounded-2xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-3">
           <div class="flex items-start justify-between gap-2">
             <div>
@@ -2453,9 +2600,15 @@ function renderSettingsModal() {
                 ${ICONS.qr}
                 <span>手机一扫即连 · 免手动输入 Token</span>
               </div>
+              ${cfg.enabled && cfg.apiKey ? `
+                <label class="inline-flex items-center justify-center gap-1.5 text-xs text-[var(--foreground)] cursor-pointer">
+                  <input type="checkbox" ${appState.settingsModal.includeAiInQr ? 'checked' : ''} class="accent-[var(--primary)]" data-action="toggle-qr-ai" />
+                  <span>配对二维码同时同步 Gemini API Key 到手机</span>
+                </label>
+              ` : ''}
               <canvas id="pairing-qr-canvas" class="mx-auto rounded-xl border border-[var(--border)] bg-white p-2"></canvas>
               <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
-                用手机系统相机 / 浏览器扫描上方二维码，将自动导入同款私有库配置（链接含专属访问令牌，请勿公开转发截图）。
+                用手机系统相机 / 浏览器扫描上方二维码，将自动导入同款私有库${cfg.enabled && cfg.apiKey && appState.settingsModal.includeAiInQr ? '与 Gemini ' : ''}配置（链接含专属访问令牌，请勿公开转发截图）。
               </p>
               <button type="button" class="btn-secondary w-full justify-center touch-target" data-action="copy-pairing-url">复制手机配对链接</button>
             </div>
@@ -2478,44 +2631,6 @@ function renderSettingsModal() {
             `}
           </div>
         </div>
-
-        <form id="api-settings-form" class="space-y-3 pt-3 border-t border-[var(--border)]">
-          <div class="flex items-center justify-between">
-            <div>
-              <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">可选：接入外部多模态大模型</h3>
-              <p class="text-xs text-[var(--muted-foreground)] mt-0.5">默认已内置本地像素 CV + 智能造型引擎，配置 Key 可增强细粒度识别与对话</p>
-            </div>
-            <input name="enabled" type="checkbox" ${cfg.enabled ? 'checked' : ''} class="accent-[var(--primary)] w-4 h-4" />
-          </div>
-
-          <div class="grid grid-cols-2 gap-2.5">
-            <label class="text-xs text-[var(--muted-foreground)] space-y-1">
-              <span>接口类型</span>
-              <select name="provider" class="field-input text-xs">
-                <option value="openai" ${cfg.provider === 'openai' ? 'selected' : ''}>OpenAI / 兼容接口</option>
-                <option value="gemini" ${cfg.provider === 'gemini' ? 'selected' : ''}>Google Gemini</option>
-              </select>
-            </label>
-            <label class="text-xs text-[var(--muted-foreground)] space-y-1">
-              <span>模型名称</span>
-              <input name="model" type="text" value="${uiEsc(cfg.model)}" class="field-input text-xs" placeholder="gpt-4o-mini / gemini-2.5-flash" />
-            </label>
-          </div>
-
-          <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
-            <span>API Base URL（OpenAI 兼容接口选填）</span>
-            <input name="baseUrl" type="url" value="${uiEsc(cfg.baseUrl)}" class="field-input text-xs" placeholder="https://api.openai.com/v1" />
-          </label>
-
-          <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
-            <span>API Key（仅保存在当前浏览器本地）</span>
-            <input name="apiKey" type="password" value="${uiEsc(cfg.apiKey)}" class="field-input text-xs" placeholder="sk-..." />
-          </label>
-
-          <div class="flex items-center justify-end gap-2">
-            <button type="submit" class="btn-primary">保存 AI 设置</button>
-          </div>
-        </form>
       </div>
     </div>
   `;
@@ -2688,7 +2803,8 @@ function render() {
   if (qrCanvas && appState.settingsModal.open) {
     const cfg = getSyncDraftConfigFromDom();
     if (cfg.token) {
-      const pairingUrl = buildPairingUrl(cfg, getPairingBaseUrl());
+      const aiCfg = appState.settingsModal.includeAiInQr ? getAiDraftConfigFromDom() : null;
+      const pairingUrl = buildPairingUrl(cfg, getPairingBaseUrl(), aiCfg);
       appState.settingsModal.pairingUrl = pairingUrl;
       renderQrToCanvas(qrCanvas, pairingUrl, 192);
     }
@@ -3337,11 +3453,17 @@ function bindEvents() {
     }
 
     // Settings modal actions
-    if (action === 'open-settings') {
+    if (action === 'open-settings' || action === 'open-gemini-settings') {
+      appState.uploadModal.open = false;
       appState.settingsModal.open = true;
       appState.settingsModal.confirmReset = false;
       appState.settingsModal.testStatus = '';
+      appState.settingsModal.aiTestStatus = '';
       render();
+      if (action === 'open-gemini-settings') {
+        const el = document.getElementById('gemini-settings-section');
+        if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
       return;
     }
     if (action === 'close-settings') {
@@ -3352,6 +3474,16 @@ function bindEvents() {
     }
     if (action === 'test-github-sync') {
       handleTestGitHubConnectionFromModal();
+      return;
+    }
+    if (action === 'test-ai-config') {
+      handleTestAiConnectionFromModal();
+      return;
+    }
+    if (action === 'select-gemini-model') {
+      const draft = getAiDraftConfigFromDom();
+      appState.apiConfig = { ...appState.apiConfig, ...draft, provider: 'gemini', model: btn.dataset.val || 'gemini-2.5-flash' };
+      render();
       return;
     }
     if (action === 'copy-pairing-url') {
@@ -3550,6 +3682,22 @@ function bindEvents() {
     } else if (action === 'draft-warmth') {
       const d = appState.uploadModal.drafts[Number(t.dataset.idx)];
       if (d) { d.warmth = Math.max(1, Math.min(5, Number(t.value) || 2)); }
+    } else if (action === 'ai-provider-change') {
+      const draft = getAiDraftConfigFromDom();
+      const nextProvider = t.value === 'openai' ? 'openai' : 'gemini';
+      const isOldDefaultModel = !draft.model || draft.model === 'gpt-4o-mini' || draft.model.startsWith('gemini-');
+      appState.apiConfig = {
+        ...appState.apiConfig,
+        ...draft,
+        provider: nextProvider,
+        model: isOldDefaultModel ? (nextProvider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini') : draft.model,
+        baseUrl: nextProvider === 'gemini' && draft.baseUrl === 'https://api.openai.com/v1' ? '' : draft.baseUrl,
+      };
+      appState.settingsModal.aiTestStatus = '';
+      render();
+    } else if (action === 'toggle-qr-ai') {
+      appState.settingsModal.includeAiInQr = Boolean(t.checked);
+      render();
     }
   });
 
@@ -3651,16 +3799,29 @@ function bindEvents() {
 
     if (form.id === 'api-settings-form') {
       const fd = new FormData(form);
+      const provider = String(fd.get('provider') || 'gemini');
+      const defaultModel = provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini';
+      const apiKey = String(fd.get('apiKey') || '').trim();
+      const hadKeyBefore = Boolean(appState.apiConfig?.apiKey);
+      const checkedEnabled = fd.get('enabled') === 'on';
+      const nextEnabled = checkedEnabled || (!hadKeyBefore && Boolean(apiKey));
+      if (nextEnabled && !apiKey) {
+        appState.settingsModal.aiTestStatus = 'err:启用外部模型请先填写 API Key（仅保存在当前浏览器本地）';
+        render();
+        return;
+      }
       appState.apiConfig = {
-        enabled: fd.get('enabled') === 'on',
-        provider: String(fd.get('provider') || 'openai'),
-        model: String(fd.get('model') || 'gpt-4o-mini').trim(),
-        baseUrl: String(fd.get('baseUrl') || 'https://api.openai.com/v1').trim(),
-        apiKey: String(fd.get('apiKey') || '').trim(),
+        enabled: nextEnabled,
+        provider,
+        model: String(fd.get('model') || defaultModel).trim() || defaultModel,
+        baseUrl: String(fd.get('baseUrl') || '').trim(),
+        apiKey,
       };
-      persistState();
-      appState.settingsModal.open = false;
-      showToast('配置已保存在本地浏览器');
+      persistState(false);
+      appState.settingsModal.aiTestStatus = nextEnabled
+        ? `ok:已保存并启用 ${provider === 'gemini' ? 'Google Gemini' : 'AI'}（${appState.apiConfig.model}），仅保存在本机浏览器。`
+        : 'info:已保存配置（当前已关闭外部模型，将使用本地离线引擎）。';
+      showToast(nextEnabled ? `已启用 ${provider === 'gemini' ? 'Gemini' : 'AI'} (${appState.apiConfig.model})` : 'AI 配置已保存在本地浏览器');
       render();
     }
   });
@@ -3753,6 +3914,8 @@ async function submitAiChat(queryText) {
     role: 'assistant',
     text: res.replyText,
     outfits: res.recommendedOutfits || [],
+    aiModel: res.aiPowered ? res.aiModel : '',
+    aiError: res.aiError || '',
   });
   render();
   const box = document.getElementById('ai-chat-scroll');
@@ -3786,7 +3949,14 @@ async function initApp() {
       appState.deletedIds = {};
     }
     if (saved.updatedAt) appState.updatedAt = saved.updatedAt;
-    if (saved.apiConfig) appState.apiConfig = { ...appState.apiConfig, ...saved.apiConfig };
+    if (saved.apiConfig) {
+      const sAi = saved.apiConfig;
+      if (!sAi.apiKey && !sAi.enabled && sAi.provider === 'openai') {
+        appState.apiConfig = { ...DEFAULT_AI_CONFIG };
+      } else {
+        appState.apiConfig = { ...DEFAULT_AI_CONFIG, ...sAi };
+      }
+    }
     if (saved.syncConfig) appState.syncConfig = { ...DEFAULT_SYNC_CONFIG, ...saved.syncConfig };
     appState.starterPurgedV1 = Boolean(saved.starterPurgedV1);
 
@@ -3825,10 +3995,16 @@ async function initApp() {
 
   const paired = consumePairingHash();
   if (paired) {
-    appState.syncConfig = { ...appState.syncConfig, ...paired };
+    const { apiConfig: pairedAi, ...pairedSync } = paired;
+    appState.syncConfig = { ...appState.syncConfig, ...pairedSync };
+    if (pairedAi && pairedAi.apiKey) {
+      appState.apiConfig = { ...DEFAULT_AI_CONFIG, ...pairedAi };
+    }
     appState.syncState = { status: 'syncing', message: '配对成功 · 同步中', detail: '' };
     persistState(false);
-    showToast('已通过扫码完成云端配对，正在拉取你的衣橱…');
+    showToast(pairedAi?.apiKey
+      ? '已通过扫码完成云端与 Gemini 配对，正在拉取你的衣橱…'
+      : '已通过扫码完成云端配对，正在拉取你的衣橱…');
   } else if (appState.syncConfig.enabled && appState.syncConfig.token) {
     appState.syncState = {
       status: 'idle',

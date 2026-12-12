@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { analyzeImagePixels } from '../src/vision-engine.js';
+import { analyzeImagePixels, analyzeWithVisionLLM } from '../src/vision-engine.js';
 import { STARTER_ITEMS, STARTER_OUTFITS } from '../src/starter-data.js';
 import {
   scoreOutfit,
@@ -8,10 +8,12 @@ import {
   auditWardrobe,
   simulatePurchase,
   askStylist,
+  DEFAULT_AI_CONFIG,
+  testAiConnection,
 } from '../src/ai-engine.js';
 import { encodeQrMatrix } from '../src/qrcode.js';
 import { parseNotionCsvAndTsv } from '../src/notion-importer.js';
-import { mergeWardrobeStates, buildPairingUrl } from '../src/github-sync.js';
+import { mergeWardrobeStates, buildPairingUrl, consumePairingHash } from '../src/github-sync.js';
 
 function createCanvasBuffer(w, h, bgRgb) {
   const data = new Uint8ClampedArray(w * h * 4);
@@ -325,4 +327,123 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Starter tombstone purge preserves user/Notion items');
 }
 
-console.log('\nALL 14 TESTS PASSED!');
+// 15. Gemini Default Config & Vision LLM JSON Parsing + Custom Proxy URL
+{
+  assert.equal(DEFAULT_AI_CONFIG.provider, 'gemini');
+  assert.equal(DEFAULT_AI_CONFIG.model, 'gemini-2.5-flash');
+
+  const origFetch = globalThis.fetch;
+  let capturedUrl = '';
+  let capturedBody = null;
+  globalThis.fetch = async (url, opts) => {
+    capturedUrl = String(url);
+    capturedBody = JSON.parse(opts.body);
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  name: '燕麦米双面羊毛大衣',
+                  category: '外套',
+                  subCategory: '羊毛大衣',
+                  seasons: ['秋', '冬'],
+                  colorName: '燕麦米',
+                  colorHex: '#DDD2BF',
+                  pattern: '纯色',
+                  fabric: '双面羊毛',
+                  warmth: 5,
+                  silhouette: 'oversized',
+                  style: '极简通勤',
+                  occasions: ['日常通勤', '商务会议'],
+                }),
+              }],
+            },
+          }],
+        };
+      },
+    };
+  };
+  try {
+    const res = await analyzeWithVisionLLM(
+      'data:image/jpeg;base64,AAAA',
+      'coat.jpg',
+      { enabled: true, provider: 'gemini', model: 'gemini-2.5-flash', baseUrl: 'https://proxy.example.com/', apiKey: 'test_gemini_key_123' }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.provider, 'gemini');
+    assert.equal(res.data.name, '燕麦米双面羊毛大衣');
+    assert.ok(capturedUrl.startsWith('https://proxy.example.com/v1beta/models/gemini-2.5-flash:generateContent?key=test_gemini_key_123'));
+    assert.equal(capturedBody.contents[0].parts[1].inline_data.mime_type, 'image/jpeg');
+    assert.equal(capturedBody.generationConfig.responseMimeType, 'application/json');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log('PASS: Gemini Vision LLM structured JSON, MIME type & custom proxy URL');
+}
+
+// 16. Gemini Connection Tester & Grounded Stylist Chat
+{
+  const origFetch = globalThis.fetch;
+  let lastReqBody = null;
+  globalThis.fetch = async (_url, opts) => {
+    lastReqBody = JSON.parse(opts.body);
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { candidates: [{ content: { parts: [{ text: '建议内搭针织配直筒西裤，冷暖层次利落。' }] } }] };
+      },
+    };
+  };
+  try {
+    const conn = await testAiConnection({ provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'test_gemini_key_123' });
+    assert.equal(conn.ok, true);
+    assert.equal(conn.provider, 'gemini');
+
+    const stylistRes = await askStylist(
+      '明天 10 度通勤穿什么？',
+      STARTER_ITEMS,
+      STARTER_OUTFITS,
+      { enabled: true, provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'test_gemini_key_123' }
+    );
+    assert.equal(stylistRes.aiPowered, true);
+    assert.equal(stylistRes.aiModel, 'gemini-2.5-flash');
+    assert.ok(stylistRes.replyText.includes('针织'));
+    assert.ok(lastReqBody.system_instruction?.parts?.[0]?.text.includes('素衣顾问'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log('PASS: Gemini connection test & grounded stylist system_instruction');
+}
+
+// 17. QR Pairing URL Carries Optional Gemini Config Roundtrip
+{
+  const pairingUrl = buildPairingUrl(
+    { owner: 'eugene725', repo: 'atelier-wardrobe-data', branch: 'main', token: 'demo_gh_token_12345' },
+    'https://eugene725.github.io/atelier-wardrobe/',
+    { enabled: true, provider: 'gemini', model: 'gemini-2.5-flash', baseUrl: '', apiKey: 'demo_gemini_key_67890' }
+  );
+  const hash = pairingUrl.slice(pairingUrl.indexOf('#'));
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    location: { hash, pathname: '/atelier-wardrobe/', search: '' },
+    history: { replaceState() {} },
+  };
+  try {
+    const parsed = consumePairingHash();
+    assert.equal(parsed.owner, 'eugene725');
+    assert.equal(parsed.token, 'demo_gh_token_12345');
+    assert.equal(parsed.apiConfig.provider, 'gemini');
+    assert.equal(parsed.apiConfig.model, 'gemini-2.5-flash');
+    assert.equal(parsed.apiConfig.apiKey, 'demo_gemini_key_67890');
+  } finally {
+    globalThis.window = origWindow;
+  }
+  console.log('PASS: QR pairing URL embeds & decodes Gemini config cleanly');
+}
+
+console.log('\nALL 17 TESTS PASSED!');

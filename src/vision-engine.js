@@ -776,30 +776,74 @@ export function buildCutoutDataUrl(displayCanvas, mask, maskW, maskH) {
   return outCanvas.toDataURL('image/png');
 }
 
-// Optional BYOK Vision LLM enhancement (gracefully returns null if not configured or blocked)
+function buildVisionGeminiUrl(model, apiKey, baseUrl = '') {
+  const cleanBase = (baseUrl || '').trim().replace(/\/+$/, '');
+  const root = cleanBase
+    ? (/\/v1(beta)?$/.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`)
+    : 'https://generativelanguage.googleapis.com/v1beta';
+  return `${root}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+}
+
+function parseLooseJsonObject(rawText) {
+  const cleaned = String(rawText || '').replace(/```json|```/gi, '').trim();
+  if (!cleaned) return null;
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error('模型返回内容不是合法 JSON');
+  }
+}
+
+function extractVisionApiError(status, bodyText) {
+  try {
+    const parsed = JSON.parse(bodyText);
+    const msg = parsed?.error?.message || parsed?.message || '';
+    if (status === 400 && /API key|API_KEY/i.test(msg)) return 'Gemini API Key 无效，请检查是否完整复制 (400)';
+    if (status === 401) return 'API Key 无效或未授权 (401)';
+    if (status === 403) return 'API Key 无权限或当前地区/项目未启用 Gemini API (403)';
+    if (status === 404) return '所选模型不存在或暂不可用，请切换为 gemini-2.5-flash (404)';
+    if (status === 429) return 'API 调用频率或免费额度已达上限，请稍后再试 (429)';
+    if (msg) return `${msg.slice(0, 100)} (${status})`;
+  } catch {
+    // ignore parse error
+  }
+  return `请求失败 (HTTP ${status})`;
+}
+
+// Optional BYOK Vision LLM enhancement (defaults to Google Gemini; gracefully returns error detail if unavailable)
 export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
   if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) return null;
-  const prompt = `你是一位专业服装买手。请识别图片中的单品，严格只返回 JSON（不要 markdown 代码块），字段如下：
+  const prompt = `你是一位专业服装买手与造型师。请仔细观察图片中的主体服饰单品，严格只返回 JSON 对象（不要输出 markdown 代码块或额外解释），字段如下：
 {
-  "name": "简短中文单品名（如：燕麦米羊绒开衫）",
+  "name": "简短优雅的中文单品名（如：燕麦米羊绒开衫、深蓝高腰直筒牛仔裤）",
   "category": "必须是以下之一: 外套, 上装, 下装, 连衣裙, 鞋履, 包袋, 配饰",
-  "subCategory": "具体子品类（如：风衣、衬衫、阔腿裤、乐福鞋、托特包）",
+  "subCategory": "具体子品类（如：风衣、西装外套、衬衫、针织衫、T恤、阔腿裤、牛仔裤、半身裙、连衣裙、乐福鞋、运动鞋、托特包、围巾）",
   "seasons": ["春", "夏", "秋", "冬" 中的一个或多个],
-  "colorName": "中文颜色名",
-  "pattern": "纯色 | 条纹 | 格纹 | 印花",
-  "fabric": "推测面料",
-  "warmth": 1到5整数,
-  "style": "极简通勤 | 法式松弛 | 智性学院 | 日常休闲 | 轻礼场合"
+  "colorName": "准确中文颜色名（如：象牙白、燕麦米、炭黑、藏青、焦糖驼）",
+  "colorHex": "主体颜色6位十六进制色值，如 #C7B49B",
+  "pattern": "必须是以下之一: 纯色, 条纹, 格纹, 印花",
+  "fabric": "推测面料（如：精纺羊毛、纯棉、牛仔丹宁、真丝、羊绒、头层牛皮）",
+  "warmth": 1到5整数(1最薄夏季,5最厚严冬),
+  "silhouette": "必须是以下之一: slim, regular, oversized",
+  "style": "必须是以下之一: 极简通勤, 法式松弛, 智性学院, 日常休闲, 轻礼场合",
+  "occasions": ["日常通勤", "商务会议", "周末漫步", "约会聚餐", "差旅出行" 中最适配的1至3个]
 }
 文件名线索: ${fileName || '未知'}`;
 
-  try {
-    const provider = apiConfig.provider || 'openai';
-    const base64 = imageDataUrl.split(',')[1] || '';
+  const provider = apiConfig.provider || 'gemini';
+  const model = (apiConfig.model || (provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini')).trim();
+  const mimeMatch = String(imageDataUrl || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+  const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
+  const base64 = String(imageDataUrl || '').split(',')[1] || '';
 
+  try {
     if (provider === 'gemini') {
-      const model = apiConfig.model || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiConfig.apiKey)}`;
+      const url = buildVisionGeminiUrl(model, apiConfig.apiKey.trim(), apiConfig.baseUrl);
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -807,25 +851,32 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
           contents: [{
             parts: [
               { text: prompt },
-              { inline_data: { mime_type: 'image/png', data: base64 } },
+              { inline_data: { mime_type: mimeType, data: base64 } },
             ],
           }],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: 'application/json',
+          },
         }),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return { ok: false, provider, model, error: extractVisionApiError(res.status, errText) };
+      }
       const json = await res.json();
-      const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const cleaned = text.replace(/```json|```/g, '').trim();
-      return JSON.parse(cleaned);
+      const parts = json?.candidates?.[0]?.content?.parts || [];
+      const text = parts.map(p => p?.text || '').join('\n').trim();
+      const data = parseLooseJsonObject(text);
+      return { ok: true, provider, model, data };
     }
 
     const baseUrl = (apiConfig.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
-    const model = apiConfig.model || 'gpt-4o-mini';
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiConfig.apiKey}`,
+        Authorization: `Bearer ${apiConfig.apiKey.trim()}`,
       },
       body: JSON.stringify({
         model,
@@ -839,13 +890,21 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
         }],
       }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, provider, model, error: extractVisionApiError(res.status, errText) };
+    }
     const json = await res.json();
     const text = json?.choices?.[0]?.message?.content || '';
-    const cleaned = text.replace(/```json|```/g, '').trim();
-    return JSON.parse(cleaned);
-  } catch {
-    return null;
+    const data = parseLooseJsonObject(text);
+    return { ok: true, provider, model, data };
+  } catch (err) {
+    return {
+      ok: false,
+      provider,
+      model,
+      error: err?.message ? `网络或解析异常：${err.message}` : '网络无法连接模型服务，请检查网络或代理设置',
+    };
   }
 }
 
@@ -869,22 +928,49 @@ export async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig
   }
 
   let engineLabel = '内置像素视觉引擎';
-  const llm = await analyzeWithVisionLLM(loaded.imageDataUrl, fileName, apiConfig);
+  const llmRes = await analyzeWithVisionLLM(loaded.imageDataUrl, fileName, apiConfig);
+  const llm = llmRes && llmRes.ok ? llmRes.data : null;
   if (llm && llm.category) {
-    engineLabel = '多模态大模型 + 像素抠图';
+    const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
+    engineLabel = `${providerLabel} + 像素抠图`;
     cvResult.name = llm.name || cvResult.name;
     if (['外套', '上装', '下装', '连衣裙', '鞋履', '包袋', '配饰'].includes(llm.category)) {
       cvResult.category = llm.category;
     }
     if (llm.subCategory) cvResult.subCategory = llm.subCategory;
-    if (Array.isArray(llm.seasons) && llm.seasons.length > 0) cvResult.seasons = llm.seasons;
-    if (llm.colorName) cvResult.color.name = llm.colorName;
-    if (llm.pattern) cvResult.pattern = llm.pattern;
+    if (Array.isArray(llm.seasons)) {
+      const validSeasons = llm.seasons.filter(s => ['春', '夏', '秋', '冬'].includes(s));
+      if (validSeasons.length > 0) cvResult.seasons = validSeasons;
+    }
+    if (typeof llm.colorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(llm.colorHex.trim())) {
+      const hex = llm.colorHex.trim().toUpperCase();
+      const r = parseInt(hex.slice(1, 3), 16);
+      const g = parseInt(hex.slice(3, 5), 16);
+      const b = parseInt(hex.slice(5, 7), 16);
+      const matched = matchNamedColor(r, g, b);
+      cvResult.color = {
+        ...cvResult.color,
+        hex,
+        family: matched.family,
+        tone: matched.tone,
+        name: llm.colorName || matched.name,
+      };
+    } else if (llm.colorName) {
+      cvResult.color.name = llm.colorName;
+    }
+    if (['纯色', '条纹', '格纹', '印花'].includes(llm.pattern)) cvResult.pattern = llm.pattern;
     if (llm.fabric) cvResult.fabric = llm.fabric;
     if (llm.warmth >= 1 && llm.warmth <= 5) cvResult.warmth = Math.round(llm.warmth);
-    if (llm.style) cvResult.style = llm.style;
+    if (['slim', 'regular', 'oversized'].includes(llm.silhouette)) cvResult.silhouette = llm.silhouette;
+    if (['极简通勤', '法式松弛', '智性学院', '日常休闲', '轻礼场合'].includes(llm.style)) cvResult.style = llm.style;
+    if (Array.isArray(llm.occasions)) {
+      const validOcc = llm.occasions.filter(o => ['日常通勤', '商务会议', '周末漫步', '约会聚餐', '差旅出行'].includes(o));
+      if (validOcc.length > 0) cvResult.occasions = validOcc;
+    }
     cvResult.confidence = 96;
-    cvResult.reasons.unshift('已接入外部 Vision AI 完成细粒度语义校正');
+    cvResult.reasons.unshift(`已由 ${providerLabel} 完成高精度多模态语义识别`);
+  } else if (llmRes && !llmRes.ok) {
+    cvResult.reasons.unshift(`外部模型暂未生效（${llmRes.error}），已自动回退本地像素引擎`);
   }
 
   return {
@@ -893,5 +979,6 @@ export async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig
     cutoutDataUrl,
     useCutout: cvResult.cutoutReliable,
     engineLabel,
+    llmError: llmRes && !llmRes.ok ? llmRes.error : '',
   };
 }

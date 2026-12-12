@@ -140,13 +140,22 @@ export function mergeWardrobeStates(localState, remoteState) {
   };
 }
 
-export function buildPairingUrl(syncConfig, baseHref = PUBLIC_APP_URL) {
-  const payload = JSON.stringify({
+export function buildPairingUrl(syncConfig, baseHref = PUBLIC_APP_URL, apiConfig = null) {
+  const payloadObj = {
     o: (syncConfig.owner || '').trim(),
     r: (syncConfig.repo || '').trim(),
     b: (syncConfig.branch || 'main').trim(),
     t: (syncConfig.token || '').trim(),
-  });
+  };
+  if (apiConfig && apiConfig.enabled && (apiConfig.apiKey || '').trim()) {
+    payloadObj.a = {
+      p: (apiConfig.provider || 'gemini').trim(),
+      m: (apiConfig.model || 'gemini-2.5-flash').trim(),
+      u: (apiConfig.baseUrl || '').trim(),
+      k: (apiConfig.apiKey || '').trim(),
+    };
+  }
+  const payload = JSON.stringify(payloadObj);
   const b64 = utf8ToBase64(payload).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const cleanBase = baseHref.split('#')[0];
   return `${cleanBase}#sync=${b64}`;
@@ -166,13 +175,23 @@ export function consumePairingHash() {
       } else {
         window.location.hash = '';
       }
-      return {
+      const res = {
         enabled: true,
         owner: parsed.o,
         repo: parsed.r,
         branch: parsed.b || 'main',
         token: parsed.t,
       };
+      if (parsed.a && parsed.a.k) {
+        res.apiConfig = {
+          enabled: true,
+          provider: parsed.a.p || 'gemini',
+          model: parsed.a.m || 'gemini-2.5-flash',
+          baseUrl: parsed.a.u || '',
+          apiKey: parsed.a.k,
+        };
+      }
+      return res;
     }
   } catch {
     // Malformed hash ignored safely
