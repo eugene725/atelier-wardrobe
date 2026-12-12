@@ -1,4 +1,4 @@
-const CACHE_NAME = 'atelier-wardrobe-v13';
+const CACHE_NAME = 'atelier-wardrobe-v14';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -31,7 +31,8 @@ self.addEventListener('fetch', (event) => {
     url.hostname.endsWith('openai.com') ||
     url.hostname.endsWith('googleapis.com') ||
     url.hostname.endsWith('tencentmaas.com') ||
-    url.hostname.endsWith('myqcloud.com')
+    url.hostname.endsWith('myqcloud.com') ||
+    url.hostname.endsWith('workers.dev')
   ) {
     return;
   }

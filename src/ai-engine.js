@@ -1274,7 +1274,7 @@ export const DEFAULT_IMAGE_API_CONFIG = {
   provider: 'hunyuan_v35', // 'hunyuan_v35' | 'gemini' | 'openai_image'
   apiKey: '',
   model: 'hy-image-v3.5-preview',
-  baseUrl: '',
+  baseUrl: 'https://atelier-look-proxy.vctchen.workers.dev',
   resolution: '2k', // '1.5k' | '2k' | '4k'
 };
 

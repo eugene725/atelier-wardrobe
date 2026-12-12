@@ -5365,7 +5365,11 @@ async function initApp() {
       }
     }
     if (saved.imageApiConfig) {
-      appState.imageApiConfig = { ...DEFAULT_IMAGE_API_CONFIG, ...saved.imageApiConfig };
+      const mergedImg = { ...DEFAULT_IMAGE_API_CONFIG, ...saved.imageApiConfig };
+      if ((mergedImg.provider || 'hunyuan_v35') === 'hunyuan_v35' && !String(mergedImg.baseUrl || '').trim()) {
+        mergedImg.baseUrl = DEFAULT_IMAGE_API_CONFIG.baseUrl;
+      }
+      appState.imageApiConfig = mergedImg;
     }
     if (saved.syncConfig) appState.syncConfig = { ...DEFAULT_SYNC_CONFIG, ...saved.syncConfig };
     appState.starterPurgedV1 = Boolean(saved.starterPurgedV1);
@@ -5411,7 +5415,11 @@ async function initApp() {
       appState.apiConfig = { ...DEFAULT_AI_CONFIG, ...pairedAi };
     }
     if (pairedImg && pairedImg.apiKey) {
-      appState.imageApiConfig = { ...DEFAULT_IMAGE_API_CONFIG, ...pairedImg };
+      const mergedPairedImg = { ...DEFAULT_IMAGE_API_CONFIG, ...pairedImg };
+      if ((mergedPairedImg.provider || 'hunyuan_v35') === 'hunyuan_v35' && !String(mergedPairedImg.baseUrl || '').trim()) {
+        mergedPairedImg.baseUrl = DEFAULT_IMAGE_API_CONFIG.baseUrl;
+      }
+      appState.imageApiConfig = mergedPairedImg;
     }
     appState.syncState = { status: 'syncing', message: '配对成功 · 同步中', detail: '' };
     persistState(false);
