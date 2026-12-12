@@ -1,6 +1,6 @@
 import { renderGarmentDataUrl, SAMPLE_DROP_PRESETS, renderSampleDropImage } from './garment-art.js';
 import { CATEGORIES, SEASONS, COLOR_FAMILIES, STYLES, OCCASIONS, STARTER_ITEMS, STARTER_OUTFITS } from './starter-data.js';
-import { analyzeImagePixels, buildCutoutDataUrl, recognizeImageFile, matchNamedColor } from './vision-engine.js';
+import { analyzeImagePixels, buildCutoutDataUrl, recognizeImageFile, recognizeImageItems, matchNamedColor } from './vision-engine.js';
 import { scoreOutfit, generateSmartOutfits, planCapsulePacking, auditWardrobe, simulatePurchase, askStylist, DEFAULT_AI_CONFIG, GEMINI_MODEL_PRESETS, LEGACY_GEMINI_MODELS, listGeminiModels, testAiConnection } from './ai-engine.js';
 import { loadWardrobeState, saveWardrobeState, triggerBackupDownload, parseBackupFile, getCachedImage, setCachedImage } from './storage.js';
 import { renderQrToCanvas } from './qrcode.js';
@@ -189,6 +189,7 @@ const appState = {
     open: false,
     tab: 'photo', // photo | manual | notion
     analyzing: false,
+    saveAsOutfit: true,
     drafts: [],
     manualForm: {
       name: '',
@@ -311,23 +312,37 @@ function scheduleCloudSync() {
 
 async function hydrateMissingCloudImages() {
   let updatedAny = false;
-  for (const item of appState.items) {
-    if (!item.imagePath || item.imageDataUrl || hydratingPaths.has(item.imagePath)) continue;
-    hydratingPaths.add(item.imagePath);
+  const fetchOne = async (path) => {
+    if (!path || hydratingPaths.has(path)) return '';
+    hydratingPaths.add(path);
     try {
-      let dataUrl = await getCachedImage(item.imagePath);
+      let dataUrl = await getCachedImage(path);
       if (!dataUrl && appState.syncConfig?.token) {
-        dataUrl = await fetchPrivateImageAsDataUrl(appState.syncConfig, item.imagePath);
-        if (dataUrl) await setCachedImage(item.imagePath, dataUrl);
+        dataUrl = await fetchPrivateImageAsDataUrl(appState.syncConfig, path);
+        if (dataUrl) await setCachedImage(path, dataUrl);
       }
+      return dataUrl || '';
+    } catch {
+      return '';
+    } finally {
+      hydratingPaths.delete(path);
+    }
+  };
+
+  for (const item of appState.items) {
+    if (item.imagePath && !item.imageDataUrl) {
+      const dataUrl = await fetchOne(item.imagePath);
       if (dataUrl) {
         item.imageDataUrl = dataUrl;
         updatedAny = true;
       }
-    } catch {
-      // keep silent; fallback silhouette renders cleanly
-    } finally {
-      hydratingPaths.delete(item.imagePath);
+    }
+    if (item.cutoutPath && !item.cutoutDataUrl) {
+      const cutUrl = await fetchOne(item.cutoutPath);
+      if (cutUrl) {
+        item.cutoutDataUrl = cutUrl;
+        updatedAny = true;
+      }
     }
   }
   if (updatedAny) render();
@@ -898,16 +913,30 @@ async function handleIncomingFiles(fileList) {
   render();
 
   const newDrafts = [];
+  const multiSummaries = [];
   for (const file of files.slice(0, 8)) {
     try {
-      const rec = await recognizeImageFile(file, file.name, appState.apiConfig);
-      newDrafts.push({
-        draftId: uid('draft'),
-        fileName: file.name,
-        ...rec,
-        brand: '',
-        price: '',
-      });
+      const res = await recognizeImageItems(file, file.name, appState.apiConfig);
+      const detectedItems = Array.isArray(res?.items) && res.items.length > 0 ? res.items : [];
+      const groupId = uid('grp');
+      for (let i = 0; i < detectedItems.length; i++) {
+        const rec = detectedItems[i];
+        newDrafts.push({
+          draftId: uid('draft'),
+          fileName: file.name,
+          sourceGroupId: groupId,
+          sourceGroupSize: detectedItems.length,
+          sourceIndex: i + 1,
+          sourceOutfitName: res.outfitName || '',
+          ...rec,
+          brand: '',
+          price: '',
+        });
+      }
+      if (detectedItems.length > 1) {
+        const cats = detectedItems.map(it => it.subCategory || it.category).join('、');
+        multiSummaries.push(`已从图片智能拆出 ${detectedItems.length} 件单品（${cats}）`);
+      }
     } catch {
       showToast(`「${file.name}」读取失败，已跳过`, 'error');
     }
@@ -915,6 +944,9 @@ async function handleIncomingFiles(fileList) {
 
   appState.uploadModal.drafts.push(...newDrafts);
   appState.uploadModal.analyzing = false;
+  if (multiSummaries.length > 0) {
+    showToast(multiSummaries[0]);
+  }
   render();
 }
 
@@ -929,14 +961,22 @@ async function handleSamplePresetRecognize(presetKey) {
   await new Promise(r => setTimeout(r, 120));
   const sample = renderSampleDropImage(preset);
   if (sample) {
-    const rec = await recognizeImageFile(sample.dataUrl, sample.fileName, appState.apiConfig);
-    appState.uploadModal.drafts.push({
-      draftId: uid('draft'),
-      fileName: sample.fileName,
-      ...rec,
-      brand: 'Atelier Sample',
-      price: '',
-    });
+    const res = await recognizeImageItems(sample.dataUrl, sample.fileName, appState.apiConfig);
+    const groupId = uid('grp');
+    for (let i = 0; i < (res.items || []).length; i++) {
+      const rec = res.items[i];
+      appState.uploadModal.drafts.push({
+        draftId: uid('draft'),
+        fileName: sample.fileName,
+        sourceGroupId: groupId,
+        sourceGroupSize: res.items.length,
+        sourceIndex: i + 1,
+        sourceOutfitName: res.outfitName || '',
+        ...rec,
+        brand: 'Atelier Sample',
+        price: '',
+      });
+    }
   }
   appState.uploadModal.analyzing = false;
   render();
@@ -947,6 +987,8 @@ function commitUploadDrafts() {
   if (!drafts.length) return;
   const now = touchNow();
   let addedCount = 0;
+  const groupCommitted = new Map();
+
   for (const d of drafts) {
     const newItem = {
       id: uid('item'),
@@ -976,12 +1018,57 @@ function commitUploadDrafts() {
     };
     appState.items.unshift(newItem);
     addedCount++;
+
+    if (d.sourceGroupId) {
+      if (!groupCommitted.has(d.sourceGroupId)) {
+        groupCommitted.set(d.sourceGroupId, { outfitName: d.sourceOutfitName || '', items: [] });
+      }
+      groupCommitted.get(d.sourceGroupId).items.push(newItem);
+    }
   }
+
+  let createdOutfits = 0;
+  if (appState.uploadModal.saveAsOutfit) {
+    for (const grp of groupCommitted.values()) {
+      if (grp.items.length < 2) continue;
+      const seasonCounts = {};
+      for (const it of grp.items) {
+        for (const s of (it.seasons || [])) seasonCounts[s] = (seasonCounts[s] || 0) + 1;
+      }
+      const sharedSeasons = SEASONS.filter(s => (seasonCounts[s] || 0) >= Math.ceil(grp.items.length * 0.5));
+      const avgWarmth = grp.items.reduce((acc, it) => acc + (it.warmth || 2), 0) / grp.items.length;
+      const tempRange = avgWarmth >= 3.5 ? [4, 14] : (avgWarmth <= 1.6 ? [22, 32] : [14, 24]);
+      const primaryStyle = grp.items[0]?.style || '日常休闲';
+      const primaryOcc = grp.items[0]?.occasions?.[0] || '日常通勤';
+      const fallbackName = grp.items.slice(0, 2).map(it => it.subCategory || it.name).join(' × ') + '穿搭';
+      appState.outfits.unshift({
+        id: uid('outfit'),
+        name: grp.outfitName || fallbackName,
+        itemIds: grp.items.map(it => it.id),
+        seasons: sharedSeasons.length ? sharedSeasons : ['春', '秋'],
+        occasion: primaryOcc,
+        style: primaryStyle,
+        tempRange,
+        rating: 5,
+        wearCount: 0,
+        lastWorn: '',
+        notes: '由全身穿搭照自动拆出并关联建档',
+        createdAt: now,
+        updatedAt: now,
+      });
+      createdOutfits++;
+    }
+  }
+
   appState.uploadModal.drafts = [];
   appState.uploadModal.open = false;
   appState.activeTab = 'items';
   persistState();
-  showToast(`已成功识别并入库 ${addedCount} 件新单品`);
+  showToast(
+    createdOutfits > 0
+      ? `已成功入库 ${addedCount} 件单品，并同步创建 ${createdOutfits} 套关联搭配`
+      : `已成功识别并入库 ${addedCount} 件新单品`
+  );
   render();
 }
 
@@ -2239,7 +2326,7 @@ function renderUploadModal() {
             </div>
 
             <div class="p-3 rounded-xl bg-[var(--content,var(--background))] border border-dashed border-[var(--border)] text-center text-xs text-[var(--muted-foreground)]">
-              亦可直接把电脑文件夹里的衣物照片拖入页面任意位置，或按 Ctrl/Cmd + V 粘贴图片，端侧像素 CV 将自动完成产品名、7 大分类、适穿季节、主色与智能抠图。
+              支持单件平铺照与全身穿搭/对镜自拍照：启用 Gemini 后可自动拆出同图全部单品（如 T 恤、牛仔裤、鞋子），并逐件精准定位与智能抠图。
             </div>
 
             <!-- One-click Pixel Sample Recognition Tests -->
@@ -2257,11 +2344,17 @@ function renderUploadModal() {
 
             ${u.analyzing ? `
               <div class="p-6 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-center space-y-2">
-                <div class="text-sm font-medium text-[var(--primary)]">正在解析图像轮廓、色彩聚类与面料纹理...</div>
+                <div class="text-sm font-medium text-[var(--primary)]">正在识别图片中的全部服饰单品、精准定位并智能抠图...</div>
               </div>
             ` : ''}
 
-            ${u.drafts.length > 0 ? `
+            ${u.drafts.length > 0 ? (() => {
+              const groupCounts = {};
+              for (const dr of u.drafts) {
+                if (dr.sourceGroupId) groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
+              }
+              const multiOutfitGroupCount = Object.values(groupCounts).filter(c => c >= 2).length;
+              return `
               <div class="space-y-3 pt-2 border-t border-[var(--border)]">
                 <div class="flex items-center justify-between">
                   <h3 class="text-sm font-semibold text-[var(--foreground)]">识别结果核对（${u.drafts.length} 件待入库）</h3>
@@ -2273,13 +2366,18 @@ function renderUploadModal() {
                       <div class="relative aspect-[4/5] studio-frame ${d.useCutout ? 'cutout-checker' : ''} rounded-xl overflow-hidden flex items-center justify-center p-2">
                         <img src="${uiEsc(d.useCutout ? d.cutoutDataUrl : d.imageDataUrl)}" alt="${uiEsc(d.name)}" class="max-h-full max-w-full object-contain" />
                         <span class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--success)] tabular-nums">置信度 ${d.confidence}%</span>
+                        ${d.sourceGroupSize > 1 ? `<span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)]">同图拆出 ${d.sourceIndex}/${d.sourceGroupSize}</span>` : ''}
                       </div>
                       ${d.cutoutReliable ? `
                         <div class="flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5">
                           <button type="button" class="flex-1 py-1 rounded text-xs ${d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="1">智能抠图</button>
-                          <button type="button" class="flex-1 py-1 rounded text-xs ${!d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="0">原图</button>
+                          <button type="button" class="flex-1 py-1 rounded text-xs ${!d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="0">${d.croppedFromOutfit ? '单品裁切' : '原图'}</button>
                         </div>
-                      ` : ''}
+                      ` : `
+                        <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+                          ${d.croppedFromOutfit ? '已自动精准裁切单品' : '复杂背景 · 已保留原图'}
+                        </div>
+                      `}
                     </div>
 
                     <div class="sm:col-span-8 space-y-2.5">
@@ -2334,12 +2432,20 @@ function renderUploadModal() {
                   </div>
                 `).join('')}
 
+                ${multiOutfitGroupCount > 0 ? `
+                  <label class="flex items-center gap-2 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
+                    <input type="checkbox" ${u.saveAsOutfit ? 'checked' : ''} class="accent-[var(--primary)]" data-action="toggle-upload-save-outfit" />
+                    <span>同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</span>
+                  </label>
+                ` : ''}
+
                 <div class="flex items-center justify-end gap-2 pt-2">
                   <button type="button" class="btn-secondary" data-action="close-upload">稍后再说</button>
                   <button type="button" class="btn-primary px-5 py-2.5" data-action="commit-drafts">确认全部入库 (${u.drafts.length} 件)</button>
                 </div>
               </div>
-            ` : ''}
+              `;
+            })() : ''}
           </div>
         ` : activeSubTab === 'manual' ? `
           <form id="manual-item-form" class="space-y-3">
@@ -3759,6 +3865,8 @@ function bindEvents() {
     } else if (action === 'draft-warmth') {
       const d = appState.uploadModal.drafts[Number(t.dataset.idx)];
       if (d) { d.warmth = Math.max(1, Math.min(5, Number(t.value) || 2)); }
+    } else if (action === 'toggle-upload-save-outfit') {
+      appState.uploadModal.saveAsOutfit = Boolean(t.checked);
     } else if (action === 'ai-provider-change') {
       const draft = getAiDraftConfigFromDom();
       const nextProvider = t.value === 'openai' ? 'openai' : 'gemini';

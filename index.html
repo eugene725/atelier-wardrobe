@@ -1757,6 +1757,220 @@ function matchNamedColor(r, g, b) {
   };
 }
 
+function srgbToLinear(c) {
+  const v = c / 255;
+  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+}
+
+function rgbToOklab(r, g, b) {
+  const rl = srgbToLinear(r);
+  const gl = srgbToLinear(g);
+  const bl = srgbToLinear(b);
+  const l = 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl;
+  const m = 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl;
+  const s = 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl;
+  const l_ = l > 0 ? Math.cbrt(l) : 0;
+  const m_ = m > 0 ? Math.cbrt(m) : 0;
+  const s_ = s > 0 ? Math.cbrt(s) : 0;
+  return [
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+  ];
+}
+
+function oklabDist(a, b) {
+  const dL = a[0] - b[0];
+  const da = (a[1] - b[1]) * 1.4;
+  const db = (a[2] - b[2]) * 1.4;
+  return Math.sqrt(dL * dL + da * da + db * db);
+}
+
+function oklabDistSq(a, b) {
+  const dL = a[0] - b[0];
+  const da = a[1] - b[1];
+  const db = a[2] - b[2];
+  return dL * dL + 1.96 * (da * da + db * db);
+}
+
+function kmeansOklab(samples, k, iterations = 7) {
+  if (!samples || samples.length === 0) return [[0.5, 0, 0]];
+  const kk = Math.min(k, samples.length);
+  const ordered = samples.slice().sort((a, b) => (a[0] * 2 + a[1] + a[2]) - (b[0] * 2 + b[1] + b[2]));
+  const centroids = [];
+  for (let i = 0; i < kk; i++) {
+    const pick = ordered[Math.min(ordered.length - 1, Math.floor(((i + 0.5) * ordered.length) / kk))];
+    centroids.push([pick[0], pick[1], pick[2]]);
+  }
+  const counts = new Int32Array(kk);
+  for (let it = 0; it < iterations; it++) {
+    const sums = Array.from({ length: kk }, () => [0, 0, 0]);
+    counts.fill(0);
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      let bestC = 0;
+      let bestD = Infinity;
+      for (let c = 0; c < kk; c++) {
+        const d = oklabDistSq(s, centroids[c]);
+        if (d < bestD) {
+          bestD = d;
+          bestC = c;
+        }
+      }
+      sums[bestC][0] += s[0];
+      sums[bestC][1] += s[1];
+      sums[bestC][2] += s[2];
+      counts[bestC]++;
+    }
+    for (let c = 0; c < kk; c++) {
+      if (counts[c] > 0) {
+        centroids[c] = [sums[c][0] / counts[c], sums[c][1] / counts[c], sums[c][2] / counts[c]];
+      }
+    }
+  }
+  const active = centroids.filter((_, i) => counts[i] > 0);
+  return active.length > 0 ? active : [centroids[0]];
+}
+
+function morphErode4(mask, width, height, minNeighbors = 4) {
+  const out = new Uint8Array(width * height);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const i = row + x;
+      if (mask[i] && (mask[i - 1] + mask[i + 1] + mask[i - width] + mask[i + width]) >= minNeighbors) {
+        out[i] = 1;
+      }
+    }
+  }
+  return out;
+}
+
+function morphDilate4(mask, width, height, guideProb = null, guideThresh = 0.44) {
+  const out = new Uint8Array(mask);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const i = row + x;
+      if (!mask[i]) {
+        if (mask[i - 1] || mask[i + 1] || mask[i - width] || mask[i + width]) {
+          if (!guideProb || guideProb[i] >= guideThresh) {
+            out[i] = 1;
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function fillSmallInteriorHoles(mask, width, height, maxHoleFraction = 0.09) {
+  const total = width * height;
+  const bgVis = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let qHead = 0;
+  let qTail = 0;
+
+  const pushBg = (idx) => {
+    if (!mask[idx] && !bgVis[idx]) {
+      bgVis[idx] = 1;
+      queue[qTail++] = idx;
+    }
+  };
+  for (let x = 0; x < width; x++) {
+    pushBg(x);
+    pushBg((height - 1) * width + x);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    pushBg(y * width);
+    pushBg(y * width + width - 1);
+  }
+  while (qHead < qTail) {
+    const cur = queue[qHead++];
+    const x = cur % width;
+    const y = (cur - x) / width;
+    if (x > 0) pushBg(cur - 1);
+    if (x < width - 1) pushBg(cur + 1);
+    if (y > 0) pushBg(cur - width);
+    if (y < height - 1) pushBg(cur + width);
+  }
+
+  let fgTotal = 0;
+  for (let i = 0; i < total; i++) if (mask[i]) fgTotal++;
+  const maxHolePx = Math.max(8, Math.floor(fgTotal * maxHoleFraction));
+
+  const holeVis = new Uint8Array(total);
+  const hq = new Int32Array(total);
+  for (let i = 0; i < total; i++) {
+    if (!mask[i] && !bgVis[i] && !holeVis[i]) {
+      let hh = 0;
+      let ht = 0;
+      holeVis[i] = 1;
+      hq[ht++] = i;
+      while (hh < ht) {
+        const cur = hq[hh++];
+        const x = cur % width;
+        const y = (cur - x) / width;
+        const tryHole = (ni) => {
+          if (!mask[ni] && !bgVis[ni] && !holeVis[ni]) {
+            holeVis[ni] = 1;
+            hq[ht++] = ni;
+          }
+        };
+        if (x > 0) tryHole(cur - 1);
+        if (x < width - 1) tryHole(cur + 1);
+        if (y > 0) tryHole(cur - width);
+        if (y < height - 1) tryHole(cur + width);
+      }
+      if (ht <= maxHolePx) {
+        for (let k = 0; k < ht; k++) mask[hq[k]] = 1;
+      }
+    }
+  }
+}
+
+function buildSoftAlphaFromMask(mask, width, height, prob = null) {
+  const total = width * height;
+  const alpha = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (mask[i]) {
+      alpha[i] = prob ? Math.min(255, Math.max(195, Math.round(prob[i] * 255))) : 255;
+    } else {
+      alpha[i] = 0;
+    }
+  }
+  const feathered = new Uint8Array(alpha);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const i = row + x;
+      const nSum = mask[i - 1] + mask[i + 1] + mask[i - width] + mask[i + width];
+      if (mask[i] && nSum < 4) {
+        feathered[i] = Math.round(alpha[i] * (0.48 + 0.13 * nSum));
+      } else if (!mask[i] && nSum >= 3) {
+        feathered[i] = prob ? Math.min(105, Math.round(prob[i] * 175)) : 48;
+      }
+    }
+  }
+  return feathered;
+}
+
+function normalizeBox2d(rawBox) {
+  if (!Array.isArray(rawBox) || rawBox.length !== 4) return null;
+  let vals = rawBox.map(Number);
+  if (!vals.every(Number.isFinite)) return null;
+  // Auto-convert 0..1 float boxes into 0..1000 Gemini scale
+  if (Math.max(...vals) <= 1.05 && Math.min(...vals) >= 0) {
+    vals = vals.map(v => v * 1000);
+  }
+  const ymin = Math.max(0, Math.min(999, Math.round(vals[0])));
+  const xmin = Math.max(0, Math.min(999, Math.round(vals[1])));
+  const ymax = Math.max(0, Math.min(1000, Math.round(vals[2])));
+  const xmax = Math.max(0, Math.min(1000, Math.round(vals[3])));
+  if (ymax - ymin < 25 || xmax - xmin < 25) return null;
+  return [ymin, xmin, ymax, xmax];
+}
+
 function segmentForeground(rgba, width, height) {
   const total = width * height;
   const borderSamples = [];
@@ -1769,15 +1983,17 @@ function segmentForeground(rgba, width, height) {
     borderSamples.push(y * width + (width - 1));
   }
 
-  // Estimate background RGB using trimmed mean (exclude outlier edges)
-  let sumR = 0, sumG = 0, sumB = 0, validCount = 0;
-  for (const idx of borderSamples) {
-    const a = rgba[idx * 4 + 3];
-    if (a < 20) continue;
-    sumR += rgba[idx * 4];
-    sumG += rgba[idx * 4 + 1];
-    sumB += rgba[idx * 4 + 2];
+  let validCount = 0;
+  const borderLabs = [];
+  const borderStep = Math.max(1, Math.floor(borderSamples.length / 400));
+  for (let bi = 0; bi < borderSamples.length; bi++) {
+    const idx = borderSamples[bi];
+    const p = idx * 4;
+    if (rgba[p + 3] < 20) continue;
     validCount++;
+    if (bi % borderStep === 0) {
+      borderLabs.push(rgbToOklab(rgba[p], rgba[p + 1], rgba[p + 2]));
+    }
   }
 
   // If image already has transparent borders
@@ -1793,24 +2009,46 @@ function segmentForeground(rgba, width, height) {
     }
     return {
       mask,
+      alphaMask: buildSoftAlphaFromMask(mask, width, height),
       fgCount,
       fgRatio: fgCount / total,
+      borderTouchRatio: 0,
       cutoutReliable: fgCount / total > 0.03,
       alreadyTransparent: true,
     };
   }
 
-  const bgR = sumR / Math.max(1, validCount);
-  const bgG = sumG / Math.max(1, validCount);
-  const bgB = sumB / Math.max(1, validCount);
-
-  let varSum = 0;
-  for (const idx of borderSamples) {
-    const d = redmeanDist(rgba[idx * 4], rgba[idx * 4 + 1], rgba[idx * 4 + 2], bgR, bgG, bgB);
-    varSum += d;
+  // Multi-cluster border background model in OKLab (handles studio gradients & subtle shadows)
+  const bgClusters = kmeansOklab(borderLabs, 3, 6);
+  let spreadSum = 0;
+  for (let i = 0; i < borderLabs.length; i++) {
+    let best = Infinity;
+    for (let c = 0; c < bgClusters.length; c++) {
+      const d = oklabDist(borderLabs[i], bgClusters[c]);
+      if (d < best) best = d;
+    }
+    spreadSum += best;
   }
-  const bgSpread = varSum / Math.max(1, validCount);
-  const bgThresh = Math.max(28, Math.min(72, 34 + bgSpread * 1.45));
+  const avgBorderSpread = spreadSum / Math.max(1, borderLabs.length);
+  const bgThresh = Math.max(0.085, Math.min(0.185, 0.095 + avgBorderSpread * 1.45));
+  const localStepThresh = Math.max(0.045, Math.min(0.09, 0.055 + avgBorderSpread * 0.7));
+
+  // Measure whether border has a single dominant coherent backdrop (studio/flat-lay) vs multi-zone real-world scenery
+  let maxClusterHits = 0;
+  for (let c = 0; c < bgClusters.length; c++) {
+    let hits = 0;
+    for (let i = 0; i < borderLabs.length; i++) {
+      if (oklabDist(borderLabs[i], bgClusters[c]) <= 0.14) hits++;
+    }
+    if (hits > maxClusterHits) maxClusterHits = hits;
+  }
+  const dominantBorderShare = maxClusterHits / Math.max(1, borderLabs.length);
+  let borderSpreadGlobal = 0;
+  const meanBorder = kmeansOklab(borderLabs, 1, 3)[0];
+  for (let i = 0; i < borderLabs.length; i++) {
+    borderSpreadGlobal += oklabDist(borderLabs[i], meanBorder);
+  }
+  borderSpreadGlobal /= Math.max(1, borderLabs.length);
 
   const visited = new Uint8Array(total);
   const isBg = new Uint8Array(total);
@@ -1818,7 +2056,27 @@ function segmentForeground(rgba, width, height) {
   let qHead = 0;
   let qTail = 0;
 
-  const tryPush = (idx) => {
+  const pixelLabs = new Array(total);
+  const getLab = (idx) => {
+    let lab = pixelLabs[idx];
+    if (!lab) {
+      const p = idx * 4;
+      lab = rgbToOklab(rgba[p], rgba[p + 1], rgba[p + 2]);
+      pixelLabs[idx] = lab;
+    }
+    return lab;
+  };
+
+  const minDistToBg = (lab) => {
+    let best = Infinity;
+    for (let c = 0; c < bgClusters.length; c++) {
+      const d = oklabDist(lab, bgClusters[c]);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  const tryPush = (idx, parentLab = null) => {
     if (visited[idx]) return;
     visited[idx] = 1;
     const p = idx * 4;
@@ -1827,23 +2085,26 @@ function segmentForeground(rgba, width, height) {
       queue[qTail++] = idx;
       return;
     }
-    const d = redmeanDist(rgba[p], rgba[p + 1], rgba[p + 2], bgR, bgG, bgB);
-    if (d <= bgThresh) {
+    const lab = getLab(idx);
+    const dBg = minDistToBg(lab);
+    const smoothCont = parentLab && oklabDist(lab, parentLab) <= localStepThresh && dBg <= bgThresh * 1.35;
+    if (dBg <= bgThresh || smoothCont) {
       isBg[idx] = 1;
       queue[qTail++] = idx;
     }
   };
 
-  for (const idx of borderSamples) tryPush(idx);
+  for (const idx of borderSamples) tryPush(idx, null);
 
   while (qHead < qTail) {
     const curr = queue[qHead++];
     const x = curr % width;
     const y = (curr - x) / width;
-    if (x > 0) tryPush(curr - 1);
-    if (x < width - 1) tryPush(curr + 1);
-    if (y > 0) tryPush(curr - width);
-    if (y < height - 1) tryPush(curr + width);
+    const pLab = pixelLabs[curr] || null;
+    if (x > 0) tryPush(curr - 1, pLab);
+    if (x < width - 1) tryPush(curr + 1, pLab);
+    if (y > 0) tryPush(curr - width, pLab);
+    if (y < height - 1) tryPush(curr + width, pLab);
   }
 
   const mask = new Uint8Array(total);
@@ -1855,11 +2116,78 @@ function segmentForeground(rgba, width, height) {
     }
   }
 
-  let fgRatio = fgCount / total;
-  let cutoutReliable = fgRatio >= 0.03 && fgRatio <= 0.90;
+  // Keep dominant connected component(s) and discard tiny background noise specks
+  if (fgCount > 20) {
+    const labels = new Int32Array(total).fill(-1);
+    const comps = [];
+    const cq = new Int32Array(total);
+    for (let i = 0; i < total; i++) {
+      if (!mask[i] || labels[i] >= 0) continue;
+      const cid = comps.length;
+      let ch = 0;
+      let ct = 0;
+      labels[i] = cid;
+      cq[ct++] = i;
+      while (ch < ct) {
+        const cur = cq[ch++];
+        const x = cur % width;
+        const y = (cur - x) / width;
+        const pushC = (ni) => {
+          if (mask[ni] && labels[ni] < 0) {
+            labels[ni] = cid;
+            cq[ct++] = ni;
+          }
+        };
+        if (x > 0) pushC(cur - 1);
+        if (x < width - 1) pushC(cur + 1);
+        if (y > 0) pushC(cur - width);
+        if (y < height - 1) pushC(cur + width);
+      }
+      comps.push({ cid, area: ct });
+    }
+    if (comps.length > 1) {
+      comps.sort((a, b) => b.area - a.area);
+      const mainArea = comps[0].area;
+      const keep = new Set([comps[0].cid]);
+      for (let k = 1; k < comps.length; k++) {
+        if (comps[k].area >= mainArea * 0.12 && comps[k].area >= total * 0.008) {
+          keep.add(comps[k].cid);
+        }
+      }
+      fgCount = 0;
+      for (let i = 0; i < total; i++) {
+        if (mask[i] && !keep.has(labels[i])) {
+          mask[i] = 0;
+        } else if (mask[i]) {
+          fgCount++;
+        }
+      }
+    }
+  }
 
-  // Fallback to center ellipse mask if background is complex real-world scenery
-  if (!cutoutReliable) {
+  // Compute how much of the outer border is still marked foreground (key signal for complex real-world scenes!)
+  let borderFgCount = 0;
+  for (const idx of borderSamples) {
+    if (mask[idx]) borderFgCount++;
+  }
+  const borderTouchRatio = borderFgCount / Math.max(1, borderSamples.length);
+
+  let fgRatio = fgCount / total;
+  // Complex scene check: require coherent dominant backdrop (>=55% perimeter share) and bounded border touch
+  let cutoutReliable =
+    fgRatio >= 0.03 &&
+    fgRatio <= 0.88 &&
+    borderTouchRatio <= 0.56 &&
+    dominantBorderShare >= 0.55 &&
+    !(borderSpreadGlobal > 0.16 && borderTouchRatio > 0.35);
+
+  if (cutoutReliable) {
+    fillSmallInteriorHoles(mask, width, height, 0.06);
+    fgCount = 0;
+    for (let i = 0; i < total; i++) if (mask[i]) fgCount++;
+    fgRatio = fgCount / total;
+  } else {
+    // Fallback to center ellipse mask strictly for local CV color/shape analysis (NOT applied as user cutout!)
     fgCount = 0;
     const cx = width * 0.5;
     const cy = height * 0.5;
@@ -1880,7 +2208,303 @@ function segmentForeground(rgba, width, height) {
     fgRatio = fgCount / total;
   }
 
-  return { mask, fgCount, fgRatio, cutoutReliable, alreadyTransparent: false };
+  return {
+    mask,
+    alphaMask: cutoutReliable ? buildSoftAlphaFromMask(mask, width, height) : null,
+    fgCount,
+    fgRatio,
+    borderTouchRatio: Number(borderTouchRatio.toFixed(3)),
+    cutoutReliable,
+    alreadyTransparent: false,
+  };
+}
+
+// Garment-aware OKLab GrabCut-style segmentation inside a padded crop around box_2d
+// Works on raw RGBA buffers in both Browser and Node.js unit tests.
+function segmentGarmentInBox(rgba, width, height, innerBoxPx, options = {}) {
+  const total = width * height;
+  const category = options.category || '上装';
+  const targetRgb = Array.isArray(options.targetRgb) && options.targetRgb.length === 3 ? options.targetRgb : null;
+  const targetLab = targetRgb ? rgbToOklab(targetRgb[0], targetRgb[1], targetRgb[2]) : null;
+
+  const ix0 = Math.max(1, Math.min(width - 2, Math.round(innerBoxPx.x0)));
+  const iy0 = Math.max(1, Math.min(height - 2, Math.round(innerBoxPx.y0)));
+  const ix1 = Math.max(ix0 + 2, Math.min(width - 1, Math.round(innerBoxPx.x1)));
+  const iy1 = Math.max(iy0 + 2, Math.min(height - 1, Math.round(innerBoxPx.y1)));
+  const ibw = Math.max(4, ix1 - ix0);
+  const ibh = Math.max(4, iy1 - iy0);
+
+  const labs = new Array(total);
+  for (let i = 0; i < total; i++) {
+    const p = i * 4;
+    labs[i] = rgbToOklab(rgba[p], rgba[p + 1], rgba[p + 2]);
+  }
+
+  const bgSamples = [];
+  const coreSamples = [];
+  const marginX = ibw * (category === '鞋履' || category === '外套' ? 0.08 : 0.16);
+  const marginY = ibh * (category === '鞋履' ? 0.10 : 0.14);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const inBox = x >= ix0 && x < ix1 && y >= iy0 && y < iy1;
+      const onBorder = x < 2 || x >= width - 2 || y < 2 || y >= height - 2;
+      if (!inBox || onBorder) {
+        bgSamples.push(labs[idx]);
+      } else if (
+        x >= ix0 + marginX && x <= ix1 - marginX &&
+        y >= iy0 + marginY && y <= iy1 - marginY
+      ) {
+        coreSamples.push(labs[idx]);
+      }
+    }
+  }
+
+  const sampleSub = (arr, limit) => {
+    if (arr.length <= limit) return arr;
+    const step = Math.max(1, Math.floor(arr.length / limit));
+    const out = [];
+    for (let i = 0; i < arr.length; i += step) out.push(arr[i]);
+    return out;
+  };
+
+  let bgClusters = kmeansOklab(sampleSub(bgSamples, 900), 6, 7);
+  const rawFgClusters = kmeansOklab(sampleSub(coreSamples, 900), 4, 7);
+
+  let fgClusters = [];
+  for (const fc of rawFgClusters) {
+    let dBg = Infinity;
+    for (const bc of bgClusters) {
+      const d = oklabDist(fc, bc);
+      if (d < dBg) dBg = d;
+    }
+    if (targetLab) {
+      const dT = oklabDist(fc, targetLab);
+      if (dT < 0.22 || dBg > 0.12) fgClusters.push(fc);
+    } else if (dBg > 0.08) {
+      fgClusters.push(fc);
+    }
+  }
+  if (fgClusters.length === 0) {
+    fgClusters = targetLab ? [targetLab] : rawFgClusters.slice(0, 2);
+  }
+  if (targetLab) {
+    let minDT = Infinity;
+    for (const fc of fgClusters) {
+      const d = oklabDist(fc, targetLab);
+      if (d < minDT) minDT = d;
+    }
+    if (minDT > 0.14) fgClusters.push(targetLab);
+  }
+
+  // Spatial prior: inside innerBox gently favors FG; outside innerBox strongly favors BG
+  const prior = new Float32Array(total);
+  const cxBox = (ix0 + ix1) * 0.5;
+  const cyBox = (iy0 + iy1) * 0.5;
+  const rx = Math.max(2, ibw * 0.54);
+  const ry = Math.max(2, ibh * 0.54);
+  const tolX = Math.max(1, Math.round(ibw * 0.03));
+  const tolY = Math.max(1, Math.round(ibh * 0.03));
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const inBox = x >= ix0 - tolX && x <= ix1 + tolX && y >= iy0 - tolY && y <= iy1 + tolY;
+      if (!inBox) {
+        const dx = Math.max(0, ix0 - x, x - ix1) / Math.max(1, ibw * 0.16);
+        const dy = Math.max(0, iy0 - y, y - iy1) / Math.max(1, ibh * 0.16);
+        prior[idx] = -0.55 - 0.70 * Math.min(1.5, Math.hypot(dx, dy));
+      } else {
+        const nx = (x - cxBox) / rx;
+        const ny = (y - cyBox) / ry;
+        const r2 = nx * nx + ny * ny;
+        if (category === '鞋履') {
+          prior[idx] = r2 <= 1.2 ? 0.12 : -0.10;
+        } else if (category === '外套') {
+          prior[idx] = r2 <= 1.15 ? 0.14 : -0.06;
+        } else {
+          prior[idx] = Math.max(-0.10, 0.18 - 0.18 * r2);
+        }
+      }
+    }
+  }
+
+  let prob = new Float32Array(total);
+  prob.fill(0.5);
+  const nextProb = new Float32Array(total);
+  const sigma2 = 2 * 0.072 * 0.072;
+  const offsets = [-1, 1, -width, width, -width - 1, -width + 1, width - 1, width + 1];
+  const offWeights = [1, 1, 1, 1, 0.7, 0.7, 0.7, 0.7];
+
+  for (let iter = 0; iter < 4; iter++) {
+    for (let i = 0; i < total; i++) {
+      const c = labs[i];
+      let dFg = Infinity;
+      for (let k = 0; k < fgClusters.length; k++) {
+        const d = oklabDist(c, fgClusters[k]);
+        if (d < dFg) dFg = d;
+      }
+      if (targetLab) {
+        const dT = oklabDist(c, targetLab) * 1.05;
+        if (dT < dFg) dFg = dT;
+      }
+      let dBg = Infinity;
+      for (let k = 0; k < bgClusters.length; k++) {
+        const d = oklabDist(c, bgClusters[k]);
+        if (d < dBg) dBg = d;
+      }
+      const score = (dBg - dFg) / (dBg + dFg + 0.05) + prior[i];
+      prob[i] = 1 / (1 + Math.exp(-5.8 * score));
+    }
+
+    // Edge-aware bilateral smoothing (preserves sharp garment silhouettes while denoising interiors)
+    for (let pass = 0; pass < 3; pass++) {
+      nextProb.set(prob);
+      for (let y = 1; y < height - 1; y++) {
+        const row = y * width;
+        for (let x = 1; x < width - 1; x++) {
+          const idx = row + x;
+          const c0 = labs[idx];
+          let wSum = 1;
+          let vSum = prob[idx];
+          for (let oi = 0; oi < 8; oi++) {
+            const nIdx = idx + offsets[oi];
+            const d2 = oklabDistSq(c0, labs[nIdx]);
+            const w = Math.exp(-d2 / sigma2) * offWeights[oi];
+            wSum += w;
+            vSum += w * prob[nIdx];
+          }
+          nextProb[idx] = vSum / wSum;
+        }
+      }
+      prob.set(nextProb);
+    }
+
+    // Clamp outer 1px border to background
+    for (let x = 0; x < width; x++) {
+      prob[x] = 0;
+      prob[(height - 1) * width + x] = 0;
+    }
+    for (let y = 0; y < height; y++) {
+      prob[y * width] = 0;
+      prob[y * width + width - 1] = 0;
+    }
+
+    const newFg = [];
+    const newBg = [];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        const inBox = x >= ix0 && x < ix1 && y >= iy0 && y < iy1;
+        if (prob[idx] > 0.62 && inBox) newFg.push(labs[idx]);
+        else if (prob[idx] < 0.35) newBg.push(labs[idx]);
+      }
+    }
+    if (newFg.length >= 20) {
+      fgClusters = kmeansOklab(sampleSub(newFg, 800), 4, 5);
+      if (targetLab) {
+        let minDT = Infinity;
+        for (const fc of fgClusters) {
+          const d = oklabDist(fc, targetLab);
+          if (d < minDT) minDT = d;
+        }
+        if (minDT > 0.22) fgClusters.push(targetLab);
+      }
+    }
+    if (newBg.length >= 20) {
+      bgClusters = kmeansOklab(sampleSub(newBg, 800), 6, 5);
+    }
+  }
+
+  // Binarize + gentle morphological opening to detach thin background tendrils
+  const rawMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (prob[i] >= 0.50 && rgba[i * 4 + 3] > 25) rawMask[i] = 1;
+  }
+  const useMorph = Math.min(ibw, ibh) >= 22;
+  const eroded = useMorph ? morphErode4(rawMask, width, height, 4) : rawMask;
+
+  // Connected-component filtering (preserves pair of shoes or open jacket panels)
+  const labels = new Int32Array(total).fill(-1);
+  const comps = [];
+  const cq = new Int32Array(total);
+  for (let i = 0; i < total; i++) {
+    if (!eroded[i] || labels[i] >= 0) continue;
+    const cid = comps.length;
+    let ch = 0;
+    let ct = 0;
+    let inBoxCnt = 0;
+    labels[i] = cid;
+    cq[ct++] = i;
+    while (ch < ct) {
+      const cur = cq[ch++];
+      const x = cur % width;
+      const y = (cur - x) / width;
+      if (x >= ix0 && x < ix1 && y >= iy0 && y < iy1) inBoxCnt++;
+      const pushC = (ni) => {
+        if (eroded[ni] && labels[ni] < 0) {
+          labels[ni] = cid;
+          cq[ct++] = ni;
+        }
+      };
+      if (x > 0) pushC(cur - 1);
+      if (x < width - 1) pushC(cur + 1);
+      if (y > 0) pushC(cur - width);
+      if (y < height - 1) pushC(cur + width);
+    }
+    comps.push({ cid, area: ct, inBoxCnt });
+  }
+
+  comps.sort((a, b) => b.inBoxCnt - a.inBoxCnt);
+  const keepIds = new Set();
+  if (comps.length > 0 && comps[0].inBoxCnt > 0) {
+    keepIds.add(comps[0].cid);
+    const maxKeep = (category === '鞋履' || category === '外套' || category === '上装') ? 2 : 1;
+    const ratioThresh = category === '鞋履' ? 0.20 : (category === '外套' ? 0.22 : 0.30);
+    for (let k = 1; k < comps.length && keepIds.size < maxKeep; k++) {
+      const c = comps[k];
+      if (c.inBoxCnt >= comps[0].inBoxCnt * ratioThresh && c.inBoxCnt >= c.area * 0.65) {
+        keepIds.add(c.cid);
+      }
+    }
+  }
+
+  const keptEroded = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (keepIds.has(labels[i])) keptEroded[i] = 1;
+  }
+  const mask = useMorph ? morphDilate4(keptEroded, width, height, prob, 0.44) : keptEroded;
+
+  fillSmallInteriorHoles(mask, width, height, 0.10);
+
+  let fgCount = 0;
+  let inBoxFg = 0;
+  let outerTouch = 0;
+  const outerTotal = (width + height) * 2 - 4;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (!mask[i]) continue;
+      fgCount++;
+      if (x >= ix0 && x < ix1 && y >= iy0 && y < iy1) inBoxFg++;
+      if (x <= 1 || x >= width - 2 || y <= 1 || y >= height - 2) outerTouch++;
+    }
+  }
+  const inBoxArea = Math.max(1, ibw * ibh);
+  const inBoxFgRatio = inBoxFg / inBoxArea;
+  const outerBorderTouch = outerTouch / Math.max(1, outerTotal);
+  const cutoutReliable = fgCount >= 24 && inBoxFgRatio >= 0.14 && inBoxFgRatio <= 0.96 && outerBorderTouch <= 0.36;
+
+  return {
+    mask,
+    alphaMask: buildSoftAlphaFromMask(mask, width, height, prob),
+    fgCount,
+    fgRatio: fgCount / total,
+    inBoxFgRatio: Number(inBoxFgRatio.toFixed(3)),
+    outerBorderTouch: Number(outerBorderTouch.toFixed(3)),
+    cutoutReliable,
+  };
 }
 
 function extractPalette(rgba, mask, width, height) {
@@ -2321,12 +2945,12 @@ function analyzeImagePixels(rgba, width, height, fileName = '') {
   };
 }
 
-// Browser helpers: load File/DataURL -> resize -> extract pixels -> build cutout PNG
+// Browser helpers: load File/DataURL -> resize -> extract pixels -> build high-res crop & cutout PNG
 function loadImageFileToPixels(fileOrDataUrl) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const maxAnalyze = 200;
+      const maxAnalyze = 220;
       const scale = Math.min(1, maxAnalyze / Math.max(img.width, img.height));
       const aw = Math.max(32, Math.round(img.width * scale));
       const ah = Math.max(32, Math.round(img.height * scale));
@@ -2336,6 +2960,30 @@ function loadImageFileToPixels(fileOrDataUrl) {
       const aCtx = aCanvas.getContext('2d');
       aCtx.drawImage(img, 0, 0, aw, ah);
       const imageData = aCtx.getImageData(0, 0, aw, ah);
+
+      // High-res working canvas (up to 1200px) so cropped garments (e.g. shoes / tops) stay sharp
+      const maxWork = 1200;
+      const wScale = Math.min(1, maxWork / Math.max(img.width, img.height));
+      const ww = Math.max(64, Math.round(img.width * wScale));
+      const wh = Math.max(64, Math.round(img.height * wScale));
+      const workCanvas = document.createElement('canvas');
+      workCanvas.width = ww;
+      workCanvas.height = wh;
+      workCanvas.getContext('2d').drawImage(img, 0, 0, ww, wh);
+
+      // Sharper, compact JPEG (max 1024px) for Vision LLM spatial detection
+      const maxLlm = 1024;
+      const lScale = Math.min(1, maxLlm / Math.max(img.width, img.height));
+      const lw = Math.max(64, Math.round(img.width * lScale));
+      const lh = Math.max(64, Math.round(img.height * lScale));
+      const lCanvas = document.createElement('canvas');
+      lCanvas.width = lw;
+      lCanvas.height = lh;
+      const lCtx = lCanvas.getContext('2d');
+      lCtx.fillStyle = '#FFFFFF';
+      lCtx.fillRect(0, 0, lw, lh);
+      lCtx.drawImage(img, 0, 0, lw, lh);
+      const llmImageDataUrl = lCanvas.toDataURL('image/jpeg', 0.86);
 
       // Display-resolution compressed image (max 520px) for storage efficiency
       const maxDisplay = 520;
@@ -2354,6 +3002,10 @@ function loadImageFileToPixels(fileOrDataUrl) {
         width: aw,
         height: ah,
         imageDataUrl,
+        llmImageDataUrl,
+        workCanvas,
+        workWidth: ww,
+        workHeight: wh,
         displayCanvas: dCanvas,
         displayWidth: dw,
         displayHeight: dh,
@@ -2397,7 +3049,21 @@ function loadImageFileToPixels(fileOrDataUrl) {
   });
 }
 
-function buildCutoutDataUrl(displayCanvas, mask, maskW, maskH) {
+function resizeCanvasToMax(srcCanvas, maxDim = 520) {
+  const sw = srcCanvas.width;
+  const sh = srcCanvas.height;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  if (scale >= 0.99) return srcCanvas;
+  const tw = Math.max(32, Math.round(sw * scale));
+  const th = Math.max(32, Math.round(sh * scale));
+  const out = document.createElement('canvas');
+  out.width = tw;
+  out.height = th;
+  out.getContext('2d').drawImage(srcCanvas, 0, 0, tw, th);
+  return out;
+}
+
+function buildCutoutDataUrl(displayCanvas, maskOrAlpha, maskW, maskH, options = {}) {
   const dw = displayCanvas.width;
   const dh = displayCanvas.height;
   const outCanvas = document.createElement('canvas');
@@ -2408,29 +3074,162 @@ function buildCutoutDataUrl(displayCanvas, mask, maskW, maskH) {
   const imgData = ctx.getImageData(0, 0, dw, dh);
   const d = imgData.data;
 
+  // Detect whether caller supplied a binary 0/1 mask or a 0..255 soft alphaMask
+  let maxVal = 0;
+  for (let i = 0; i < maskOrAlpha.length; i += Math.max(1, Math.floor(maskOrAlpha.length / 256))) {
+    if (maskOrAlpha[i] > maxVal) maxVal = maskOrAlpha[i];
+  }
+  const alphaSrc = maxVal <= 1 ? buildSoftAlphaFromMask(maskOrAlpha, maskW, maskH) : maskOrAlpha;
+
+  let minX = dw;
+  let minY = dh;
+  let maxX = -1;
+  let maxY = -1;
+
+  // Smooth bilinear upsampling of alpha matte eliminates jagged blocky edges
   for (let y = 0; y < dh; y++) {
-    const my = Math.min(maskH - 1, Math.floor((y / dh) * maskH));
+    const fy = ((y + 0.5) / dh) * maskH - 0.5;
+    const y0 = Math.max(0, Math.min(maskH - 1, Math.floor(fy)));
+    const y1 = Math.max(0, Math.min(maskH - 1, y0 + 1));
+    const ty = Math.max(0, Math.min(1, fy - y0));
+    const row0 = y0 * maskW;
+    const row1 = y1 * maskW;
+
     for (let x = 0; x < dw; x++) {
-      const mx = Math.min(maskW - 1, Math.floor((x / dw) * maskW));
-      const mIdx = my * maskW + mx;
+      const fx = ((x + 0.5) / dw) * maskW - 0.5;
+      const x0 = Math.max(0, Math.min(maskW - 1, Math.floor(fx)));
+      const x1 = Math.max(0, Math.min(maskW - 1, x0 + 1));
+      const tx = Math.max(0, Math.min(1, fx - x0));
+
+      const a00 = alphaSrc[row0 + x0];
+      const a10 = alphaSrc[row0 + x1];
+      const a01 = alphaSrc[row1 + x0];
+      const a11 = alphaSrc[row1 + x1];
+      const top = a00 + (a10 - a00) * tx;
+      const bot = a01 + (a11 - a01) * tx;
+      const rawA = top + (bot - top) * ty;
+
+      // Gentle contrast curve keeps interiors solid and removes low-alpha halo dust
+      let normA = rawA / 255;
+      if (normA < 0.08) normA = 0;
+      else if (normA > 0.88) normA = 1;
+      else {
+        const u = (normA - 0.08) / 0.80;
+        normA = u * u * (3 - 2 * u);
+      }
+
       const p = (y * dw + x) * 4;
-      if (!mask[mIdx]) {
-        d[p + 3] = 0;
-      } else {
-        // Soft 1-pixel edge feathering
-        const left = mx > 0 ? mask[mIdx - 1] : 0;
-        const right = mx < maskW - 1 ? mask[mIdx + 1] : 0;
-        const up = my > 0 ? mask[mIdx - maskW] : 0;
-        const down = my < maskH - 1 ? mask[mIdx + maskW] : 0;
-        const neighbors = left + right + up + down;
-        if (neighbors < 4) {
-          d[p + 3] = Math.round(d[p + 3] * (0.45 + neighbors * 0.14));
-        }
+      const finalA = Math.round((d[p + 3] / 255) * normA * 255);
+      d[p + 3] = finalA;
+      if (finalA > 20) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
       }
     }
   }
   ctx.putImageData(imgData, 0, 0);
-  return outCanvas.toDataURL('image/png');
+
+  if (options.trim && maxX > minX && maxY > minY) {
+    const tw = maxX - minX + 1;
+    const th = maxY - minY + 1;
+    const pad = Math.max(8, Math.round(Math.max(tw, th) * 0.10));
+    const trimmed = document.createElement('canvas');
+    trimmed.width = tw + pad * 2;
+    trimmed.height = th + pad * 2;
+    trimmed.getContext('2d').drawImage(outCanvas, minX, minY, tw, th, pad, pad, tw, th);
+    return resizeCanvasToMax(trimmed, options.maxDim || 520).toDataURL('image/png');
+  }
+
+  return resizeCanvasToMax(outCanvas, options.maxDim || 520).toDataURL('image/png');
+}
+
+function hexToRgbTuple(hex) {
+  if (typeof hex !== 'string') return null;
+  const clean = hex.trim();
+  if (!/^#[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(1, 3), 16),
+    parseInt(clean.slice(3, 5), 16),
+    parseInt(clean.slice(5, 7), 16),
+  ];
+}
+
+function buildGarmentCropAndCutout(workCanvas, box2d, targetHex, category) {
+  const W = workCanvas.width;
+  const H = workCanvas.height;
+  const [ymin, xmin, ymax, xmax] = box2d;
+
+  const bx0 = Math.max(0, Math.floor((xmin / 1000) * W));
+  const by0 = Math.max(0, Math.floor((ymin / 1000) * H));
+  const bx1 = Math.min(W, Math.ceil((xmax / 1000) * W));
+  const by1 = Math.min(H, Math.ceil((ymax / 1000) * H));
+  const bw = Math.max(16, bx1 - bx0);
+  const bh = Math.max(16, by1 - by0);
+
+  // 1. Clean tight rectangular garment crop (with 8% margin) for "单品裁切" view
+  const rPadX = Math.max(6, Math.round(bw * 0.08));
+  const rPadY = Math.max(6, Math.round(bh * 0.08));
+  const rx0 = Math.max(0, bx0 - rPadX);
+  const ry0 = Math.max(0, by0 - rPadY);
+  const rx1 = Math.min(W, bx1 + rPadX);
+  const ry1 = Math.min(H, by1 + rPadY);
+  const rectCanvas = document.createElement('canvas');
+  rectCanvas.width = Math.max(16, rx1 - rx0);
+  rectCanvas.height = Math.max(16, ry1 - ry0);
+  rectCanvas.getContext('2d').drawImage(workCanvas, rx0, ry0, rectCanvas.width, rectCanvas.height, 0, 0, rectCanvas.width, rectCanvas.height);
+  const cropDataUrl = resizeCanvasToMax(rectCanvas, 520).toDataURL('image/jpeg', 0.90);
+
+  // 2. Wider padded crop (22% X / 18% Y) so GrabCut captures surrounding background colors cleanly
+  const padX = Math.max(10, Math.round(bw * 0.22));
+  const padY = Math.max(10, Math.round(bh * 0.18));
+  const cx0 = Math.max(0, bx0 - padX);
+  const cy0 = Math.max(0, by0 - padY);
+  const cx1 = Math.min(W, bx1 + padX);
+  const cy1 = Math.min(H, by1 + padY);
+  const cw = Math.max(24, cx1 - cx0);
+  const ch = Math.max(24, cy1 - cy0);
+
+  const paddedCanvas = document.createElement('canvas');
+  paddedCanvas.width = cw;
+  paddedCanvas.height = ch;
+  paddedCanvas.getContext('2d').drawImage(workCanvas, cx0, cy0, cw, ch, 0, 0, cw, ch);
+
+  const maxSeg = 200;
+  const segScale = Math.min(1, maxSeg / Math.max(cw, ch));
+  const sw = Math.max(32, Math.round(cw * segScale));
+  const sh = Math.max(32, Math.round(ch * segScale));
+  const segCanvas = document.createElement('canvas');
+  segCanvas.width = sw;
+  segCanvas.height = sh;
+  const segCtx = segCanvas.getContext('2d');
+  segCtx.drawImage(paddedCanvas, 0, 0, sw, sh);
+  const segRgba = segCtx.getImageData(0, 0, sw, sh).data;
+
+  const innerBoxPx = {
+    x0: (bx0 - cx0) * segScale,
+    y0: (by0 - cy0) * segScale,
+    x1: (bx1 - cx0) * segScale,
+    y1: (by1 - cy0) * segScale,
+  };
+
+  const segRes = segmentGarmentInBox(segRgba, sw, sh, innerBoxPx, {
+    targetRgb: hexToRgbTuple(targetHex),
+    category,
+  });
+
+  const cutoutDataUrl = segRes.cutoutReliable
+    ? buildCutoutDataUrl(paddedCanvas, segRes.alphaMask, sw, sh, { trim: true, maxDim: 520 })
+    : cropDataUrl;
+
+  return {
+    cropDataUrl,
+    cutoutDataUrl,
+    cutoutReliable: segRes.cutoutReliable,
+    inBoxFgRatio: segRes.inBoxFgRatio,
+    outerBorderTouch: segRes.outerBorderTouch,
+  };
 }
 
 function buildVisionGeminiRoot(baseUrl = '') {
@@ -2456,19 +3255,133 @@ function extractVisionGeminiText(json) {
   return answer || parts.map(p => p?.text || '').join('\n').trim();
 }
 
-function parseLooseJsonObject(rawText) {
+function parseLooseJsonPayload(rawText) {
   const cleaned = String(rawText || '').replace(/```json|```/gi, '').trim();
   if (!cleaned) return null;
   try {
     return JSON.parse(cleaned);
   } catch {
-    const start = cleaned.indexOf('{');
-    const end = cleaned.lastIndexOf('}');
-    if (start >= 0 && end > start) {
-      return JSON.parse(cleaned.slice(start, end + 1));
+    const objStart = cleaned.indexOf('{');
+    const arrStart = cleaned.indexOf('[');
+    if (arrStart >= 0 && (objStart < 0 || arrStart < objStart)) {
+      const arrEnd = cleaned.lastIndexOf(']');
+      if (arrEnd > arrStart) return JSON.parse(cleaned.slice(arrStart, arrEnd + 1));
+    }
+    const objEnd = cleaned.lastIndexOf('}');
+    if (objStart >= 0 && objEnd > objStart) {
+      return JSON.parse(cleaned.slice(objStart, objEnd + 1));
     }
     throw new Error('模型返回内容不是合法 JSON');
   }
+}
+
+const VALID_CATEGORIES = ['外套', '上装', '下装', '连衣裙', '鞋履', '包袋', '配饰'];
+const VALID_SEASONS = ['春', '夏', '秋', '冬'];
+const VALID_PATTERNS = ['纯色', '条纹', '格纹', '印花'];
+const VALID_SILHOUETTES = ['slim', 'regular', 'oversized'];
+const VALID_STYLES = ['极简通勤', '法式松弛', '智性学院', '日常休闲', '轻礼场合'];
+const VALID_OCCASIONS = ['日常通勤', '商务会议', '周末漫步', '约会聚餐', '差旅出行'];
+const CATEGORY_SORT_ORDER = { '外套': 1, '连衣裙': 2, '上装': 3, '下装': 4, '鞋履': 5, '包袋': 6, '配饰': 7 };
+
+function boxIoU(a, b) {
+  if (!a || !b) return 0;
+  const y0 = Math.max(a[0], b[0]);
+  const x0 = Math.max(a[1], b[1]);
+  const y1 = Math.min(a[2], b[2]);
+  const x1 = Math.min(a[3], b[3]);
+  const inter = Math.max(0, y1 - y0) * Math.max(0, x1 - x0);
+  if (inter <= 0) return 0;
+  const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+  const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+  return inter / (areaA + areaB - inter);
+}
+
+function normalizeVisionItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const category = VALID_CATEGORIES.includes(raw.category) ? raw.category : '';
+  if (!category) return null;
+  const seasons = Array.isArray(raw.seasons)
+    ? raw.seasons.filter(s => VALID_SEASONS.includes(s))
+    : [];
+  const occasions = Array.isArray(raw.occasions)
+    ? raw.occasions.filter(o => VALID_OCCASIONS.includes(o))
+    : [];
+  const colorHex = typeof raw.colorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.colorHex.trim())
+    ? raw.colorHex.trim().toUpperCase()
+    : '';
+  const box2d = normalizeBox2d(raw.box_2d || raw.box2d || raw.bbox);
+  const warmthNum = Number(raw.warmth);
+
+  return {
+    name: String(raw.name || '').trim(),
+    category,
+    subCategory: String(raw.subCategory || '').trim() || category,
+    seasons: seasons.length > 0 ? seasons : ['春', '秋'],
+    colorName: String(raw.colorName || '').trim(),
+    colorHex,
+    pattern: VALID_PATTERNS.includes(raw.pattern) ? raw.pattern : '纯色',
+    fabric: String(raw.fabric || '').trim(),
+    warmth: Number.isFinite(warmthNum) && warmthNum >= 1 && warmthNum <= 5 ? Math.round(warmthNum) : 2,
+    silhouette: VALID_SILHOUETTES.includes(raw.silhouette) ? raw.silhouette : 'regular',
+    style: VALID_STYLES.includes(raw.style) ? raw.style : '日常休闲',
+    occasions: occasions.length > 0 ? occasions : ['日常通勤', '周末漫步'],
+    box_2d: box2d,
+    reason: String(raw.reason || '').trim(),
+  };
+}
+
+function normalizeVisionLLMOutput(parsed) {
+  if (!parsed) return { sceneType: 'flatlay', outfitName: '', items: [] };
+  let rawItems = [];
+  let sceneType = 'flatlay';
+  let outfitName = '';
+
+  if (Array.isArray(parsed)) {
+    rawItems = parsed;
+    sceneType = parsed.length > 1 ? 'outfit' : 'flatlay';
+  } else if (typeof parsed === 'object') {
+    if (Array.isArray(parsed.items)) {
+      rawItems = parsed.items;
+      sceneType = ['outfit', 'flatlay', 'complex'].includes(parsed.sceneType)
+        ? parsed.sceneType
+        : (rawItems.length > 1 ? 'outfit' : 'flatlay');
+      outfitName = String(parsed.outfitName || '').trim();
+    } else if (parsed.category) {
+      // Legacy single-item JSON format compatibility
+      rawItems = [parsed];
+      sceneType = ['outfit', 'flatlay', 'complex'].includes(parsed.sceneType) ? parsed.sceneType : 'flatlay';
+    }
+  }
+
+  const normalized = [];
+  for (const raw of rawItems) {
+    const item = normalizeVisionItem(raw);
+    if (!item) continue;
+    // Deduplicate overlapping detections of the same category (e.g. mirror reflections or double boxes)
+    const isDup = normalized.some(existing =>
+      existing.category === item.category &&
+      ((existing.box_2d && item.box_2d && boxIoU(existing.box_2d, item.box_2d) > 0.72) ||
+        (!existing.box_2d && !item.box_2d && existing.name && existing.name === item.name))
+    );
+    if (!isDup) normalized.push(item);
+  }
+
+  normalized.sort((a, b) => {
+    const oa = CATEGORY_SORT_ORDER[a.category] || 9;
+    const ob = CATEGORY_SORT_ORDER[b.category] || 9;
+    if (oa !== ob) return oa - ob;
+    return (a.box_2d?.[0] ?? 500) - (b.box_2d?.[0] ?? 500);
+  });
+
+  if (normalized.length > 1 && sceneType === 'flatlay') {
+    sceneType = 'outfit';
+  }
+
+  return {
+    sceneType,
+    outfitName,
+    items: normalized.slice(0, 8),
+  };
 }
 
 function extractVisionApiError(status, bodyText) {
@@ -2489,30 +3402,43 @@ function extractVisionApiError(status, bodyText) {
   return `请求失败 (HTTP ${status})`;
 }
 
-// Optional BYOK Vision LLM enhancement (defaults to Google Gemini; gracefully returns error detail if unavailable)
+// Optional BYOK Vision LLM enhancement (defaults to Google Gemini; detects single OR multiple garments + tight box_2d)
 async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
   if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) return null;
-  const prompt = `你是一位专业服装买手与造型师。请仔细观察图片中的主体服饰单品，严格只返回 JSON 对象（不要输出 markdown 代码块或额外解释），字段如下：
+  const prompt = `你是一位专业服装买手、视觉检测专家与造型师。请仔细观察整张图片，识别出前景主体穿着或展示的**所有**独立服饰单品，严格只返回一个 JSON 对象（不要输出 markdown 代码块或额外解释）：
 {
-  "name": "简短优雅的中文单品名（如：燕麦米羊绒开衫、深蓝高腰直筒牛仔裤）",
-  "category": "必须是以下之一: 外套, 上装, 下装, 连衣裙, 鞋履, 包袋, 配饰",
-  "subCategory": "具体子品类（如：风衣、西装外套、衬衫、针织衫、T恤、阔腿裤、牛仔裤、半身裙、连衣裙、乐福鞋、运动鞋、托特包、围巾）",
-  "seasons": ["春", "夏", "秋", "冬" 中的一个或多个],
-  "colorName": "准确中文颜色名（如：象牙白、燕麦米、炭黑、藏青、焦糖驼）",
-  "colorHex": "主体颜色6位十六进制色值，如 #C7B49B",
-  "pattern": "必须是以下之一: 纯色, 条纹, 格纹, 印花",
-  "fabric": "推测面料（如：精纺羊毛、纯棉、牛仔丹宁、真丝、羊绒、头层牛皮）",
-  "warmth": 1到5整数(1最薄夏季,5最厚严冬),
-  "silhouette": "必须是以下之一: slim, regular, oversized",
-  "style": "必须是以下之一: 极简通勤, 法式松弛, 智性学院, 日常休闲, 轻礼场合",
-  "occasions": ["日常通勤", "商务会议", "周末漫步", "约会聚餐", "差旅出行" 中最适配的1至3个]
+  "sceneType": "outfit(人物全身/半身穿搭或对镜自拍) | flatlay(干净背景的单件衣物平铺/商品图) | complex(复杂背景中的单件衣物)",
+  "outfitName": "如果是人物穿搭照，起一个简短优雅的中文穿搭名（如：藏蓝T恤浅蓝牛仔清爽日常Look）；若仅单件平铺填空气字符串",
+  "items": [
+    {
+      "name": "简短优雅的中文单品名（如：藏蓝圆领纯棉短袖T恤、浅蓝水洗直筒牛仔裤、白色极简低帮板鞋）",
+      "category": "必须是以下之一: 外套, 上装, 下装, 连衣裙, 鞋履, 包袋, 配饰",
+      "subCategory": "具体子品类（如：风衣、西装外套、夹克、衬衫、针织衫、T恤、卫衣、阔腿裤、牛仔裤、西裤、短裤、半身裙、连衣裙、乐福鞋、运动鞋、板鞋、短靴、托特包、围巾）",
+      "seasons": ["春", "夏", "秋", "冬" 中的一个或多个],
+      "colorName": "准确中文颜色名（如：藏青、浅丹宁蓝、纯白、象牙白、燕麦米、炭黑、深咖）",
+      "colorHex": "该单品主体颜色的6位十六进制色值，如 #263652",
+      "pattern": "必须是以下之一: 纯色, 条纹, 格纹, 印花",
+      "fabric": "推测面料（如：精梳纯棉、水洗丹宁、头层牛皮、帆布、精纺羊毛、真丝、羊绒）",
+      "warmth": 1到5整数(1最薄夏季,5最厚严冬),
+      "silhouette": "必须是以下之一: slim, regular, oversized",
+      "style": "必须是以下之一: 极简通勤, 法式松弛, 智性学院, 日常休闲, 轻礼场合",
+      "occasions": ["日常通勤", "商务会议", "周末漫步", "约会聚餐", "差旅出行" 中最适配的1至3个],
+      "box_2d": [ymin, xmin, ymax, xmax],
+      "reason": "18字以内的版型与材质视觉说明"
+    }
+  ]
 }
+关键规则（务必严格遵守）：
+1. **全身/半身穿搭必须全部拆出**：只要画面中清晰可见多件服饰（如外套、内搭/T恤、牛仔裤/长裤/半裙、鞋子、时尚包袋），必须逐一放入 items 数组，绝不能漏掉裤子或鞋子！例如穿 T恤 + 牛仔裤 + 鞋子 -> items 必须返回 3 项。
+2. **一双鞋合并为 1 件**：左右两只鞋合并为 1 条 category="鞋履"，box_2d 紧密框住两只鞋整体。
+3. **忽略非服饰杂物与镜面远景**：不要识别手机、咖啡杯、一次性牛皮纸袋/塑料购物袋、电梯墙/镜子背景；若是对镜自拍，只识别最前景人物身上的单品，忽略镜中无限反射小影。
+4. **精准 box_2d 坐标**：[ymin, xmin, ymax, xmax] 为 0 到 1000 的整数（ymin 顶部、xmin 左侧、ymax 底部、xmax 右侧），紧密贴合该单品本身外沿，尽量不要把人脸、大片墙面或相邻衣物包进去。
 文件名线索: ${fileName || '未知'}`;
 
   const provider = apiConfig.provider || 'gemini';
   const model = (apiConfig.model || (provider === 'gemini' ? 'gemini-3.8-flash' : 'gpt-4o-mini')).trim().replace(/^models\//i, '');
   const mimeMatch = String(imageDataUrl || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
-  const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
+  const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
   const base64 = String(imageDataUrl || '').split(',')[1] || '';
 
   try {
@@ -2543,8 +3469,17 @@ async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
       }
       const json = await res.json();
       const text = extractVisionGeminiText(json);
-      const data = parseLooseJsonObject(text);
-      return { ok: true, provider, model, data };
+      const parsed = parseLooseJsonPayload(text);
+      const normalized = normalizeVisionLLMOutput(parsed);
+      return {
+        ok: true,
+        provider,
+        model,
+        sceneType: normalized.sceneType,
+        outfitName: normalized.outfitName,
+        items: normalized.items,
+        data: normalized.items[0] || parsed,
+      };
     }
 
     const baseUrl = (apiConfig.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
@@ -2572,8 +3507,17 @@ async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
     }
     const json = await res.json();
     const text = json?.choices?.[0]?.message?.content || '';
-    const data = parseLooseJsonObject(text);
-    return { ok: true, provider, model, data };
+    const parsed = parseLooseJsonPayload(text);
+    const normalized = normalizeVisionLLMOutput(parsed);
+    return {
+      ok: true,
+      provider,
+      model,
+      sceneType: normalized.sceneType,
+      outfitName: normalized.outfitName,
+      items: normalized.items,
+      data: normalized.items[0] || parsed,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -2584,80 +3528,245 @@ async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
   }
 }
 
-async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig = null) {
+function resolveColorFamilyFromName(colorName, fallbackFamily) {
+  const name = String(colorName || '');
+  if (!name) return fallbackFamily;
+  if (/(藏青|藏蓝|海军蓝|丹宁|牛仔|宝蓝|深蓝|靛蓝)/.test(name)) return '蓝丹宁';
+  if (/(卡其|驼|棕|咖|沙|焦糖|栗|燕麦|大地|橄榄|军绿|杏|米棕)/.test(name)) return '大地色';
+  if (/(纯白|象牙白|米白|奶白|黑|灰|银|炭黑)/.test(name)) return '中性色';
+  if (/(雾霾蓝|天蓝|冰川蓝|浅蓝|鼠尾草|森绿|樱花|干枯玫瑰|粉|薰衣草|莫兰迪)/.test(name)) return '莫兰迪';
+  if (/(红|酒红|勃艮第|砖红|黄|姜黄|橙|紫)/.test(name)) return '亮色点缀';
+  return fallbackFamily;
+}
+
+function resolveLlmColor(colorHex, colorName, fallbackColor) {
+  const rgb = hexToRgbTuple(colorHex);
+  if (rgb) {
+    const matched = matchNamedColor(rgb[0], rgb[1], rgb[2]);
+    const finalName = colorName || matched.name;
+    return {
+      ...matched,
+      hex: colorHex.toUpperCase(),
+      name: finalName,
+      family: resolveColorFamilyFromName(finalName, matched.family),
+    };
+  }
+  if (colorName) {
+    const dictHit = COLOR_DICTIONARY.find(c => c.name === colorName || colorName.includes(c.name) || c.name.includes(colorName));
+    if (dictHit) {
+      const matched = matchNamedColor(dictHit.rgb[0], dictHit.rgb[1], dictHit.rgb[2]);
+      return { ...matched, name: colorName, family: resolveColorFamilyFromName(colorName, matched.family) };
+    }
+    return {
+      ...fallbackColor,
+      name: colorName,
+      family: resolveColorFamilyFromName(colorName, fallbackColor?.family || '中性色'),
+    };
+  }
+  return fallbackColor;
+}
+
+function inferShapeFromCategory(category, subCategory = '', name = '') {
+  const hay = `${subCategory} ${name}`;
+  if (category === '外套') {
+    if (/(风衣|大衣|trench|coat)/i.test(hay)) return 'trench';
+    if (/(羽绒|棉服|puffer|down)/i.test(hay)) return 'puffer';
+    return 'blazer';
+  }
+  if (category === '上装') {
+    if (/(针织|毛衣|羊绒|开衫|knit|sweater)/i.test(hay)) return 'knit';
+    if (/(t恤|短袖|tee|polo)/i.test(hay)) return 'tee';
+    return 'shirt';
+  }
+  if (category === '下装') {
+    if (/(裙|skirt)/i.test(hay)) return 'skirt';
+    if (/(牛仔|丹宁|jeans|denim)/i.test(hay)) return 'jeans';
+    return 'trousers';
+  }
+  if (category === '连衣裙') return 'dress';
+  if (category === '鞋履') {
+    if (/(运动|板鞋|小白鞋|球鞋|德训|sneaker|trainer)/i.test(hay)) return 'sneaker';
+    return 'loafer';
+  }
+  if (category === '包袋') return 'tote';
+  return 'scarf';
+}
+
+function buildLlmTopCandidates(category) {
+  const alts = {
+    '外套': ['上装', '连衣裙'],
+    '上装': ['外套', '连衣裙'],
+    '下装': ['连衣裙', '外套'],
+    '连衣裙': ['上装', '下装'],
+    '鞋履': ['配饰', '包袋'],
+    '包袋': ['配饰', '鞋履'],
+    '配饰': ['包袋', '上装'],
+  };
+  const [alt1, alt2] = alts[category] || ['上装', '外套'];
+  return [
+    { category, score: 0.96 },
+    { category: alt1, score: 0.14 },
+    { category: alt2, score: 0.06 },
+  ];
+}
+
+async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfig = null) {
   const loaded = await loadImageFileToPixels(fileOrDataUrl);
+  const effectiveName = fileName || (fileOrDataUrl && fileOrDataUrl.name) || '';
   const cvResult = analyzeImagePixels(
     loaded.imageData.data,
     loaded.width,
     loaded.height,
-    fileName || (fileOrDataUrl && fileOrDataUrl.name) || ''
+    effectiveName
   );
 
+  const llmRes = await analyzeWithVisionLLM(loaded.llmImageDataUrl || loaded.imageDataUrl, effectiveName, apiConfig);
+
+  // Path A: Vision LLM succeeded with 1+ detected items
+  if (llmRes && llmRes.ok && Array.isArray(llmRes.items) && llmRes.items.length > 0) {
+    const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
+    const totalDetected = llmRes.items.length;
+    const isMulti = totalDetected > 1;
+    const isFlatlaySingle = totalDetected === 1 && llmRes.sceneType === 'flatlay';
+    const fullFlatlayCutoutOk = isFlatlaySingle && cvResult.cutoutReliable && (cvResult.segmentation?.borderTouchRatio ?? 1) <= 0.38;
+
+    const fullFlatlayCutoutUrl = fullFlatlayCutoutOk
+      ? (cvResult.segmentation.alreadyTransparent
+          ? loaded.imageDataUrl
+          : buildCutoutDataUrl(loaded.workCanvas, cvResult.segmentation.alphaMask || cvResult.segmentation.mask, loaded.width, loaded.height, { trim: true, maxDim: 520 }))
+      : null;
+
+    const results = llmRes.items.map((llmItem, idx) => {
+      const color = resolveLlmColor(llmItem.colorHex, llmItem.colorName, cvResult.color);
+      const shape = inferShapeFromCategory(llmItem.category, llmItem.subCategory, llmItem.name);
+
+      let itemImageDataUrl = loaded.imageDataUrl;
+      let cutoutDataUrl = loaded.imageDataUrl;
+      let cutoutReliable = false;
+      let croppedFromOutfit = false;
+
+      if (fullFlatlayCutoutOk && fullFlatlayCutoutUrl) {
+        itemImageDataUrl = loaded.imageDataUrl;
+        cutoutDataUrl = fullFlatlayCutoutUrl;
+        cutoutReliable = true;
+      } else if (llmItem.box_2d && loaded.workCanvas) {
+        const cropCut = buildGarmentCropAndCutout(loaded.workCanvas, llmItem.box_2d, color.hex, llmItem.category);
+        itemImageDataUrl = cropCut.cropDataUrl;
+        cutoutDataUrl = cropCut.cutoutDataUrl;
+        cutoutReliable = cropCut.cutoutReliable;
+        croppedFromOutfit = true;
+      } else if (cvResult.cutoutReliable && !cvResult.segmentation.alreadyTransparent) {
+        cutoutDataUrl = buildCutoutDataUrl(loaded.workCanvas, cvResult.segmentation.alphaMask || cvResult.segmentation.mask, loaded.width, loaded.height, { trim: true, maxDim: 520 });
+        cutoutReliable = true;
+      }
+
+      const reasons = [];
+      if (isMulti) {
+        reasons.push(`${providerLabel} 同图拆出 ${idx + 1}/${totalDetected}`);
+      } else {
+        reasons.push(`已由 ${providerLabel} 完成多模态识别`);
+      }
+      if (llmItem.reason) reasons.push(llmItem.reason);
+      reasons.push(`主色「${color.name}」(${color.family}) · ${llmItem.pattern}${llmItem.fabric ? ` · ${llmItem.fabric}` : ''}`);
+      if (croppedFromOutfit) {
+        reasons.push(cutoutReliable ? '已自动定位单品并完成智能抠图' : '已自动定位并精准裁切单品');
+      } else if (cutoutReliable) {
+        reasons.push('已完成背景智能抠图');
+      }
+
+      return {
+        name: llmItem.name || `${color.name}${llmItem.subCategory}`,
+        category: llmItem.category,
+        subCategory: llmItem.subCategory || llmItem.category,
+        topCandidates: buildLlmTopCandidates(llmItem.category),
+        seasons: llmItem.seasons,
+        color,
+        secondaryHex: '',
+        pattern: llmItem.pattern,
+        fabric: llmItem.fabric || (llmItem.category === '鞋履' || llmItem.category === '包袋' ? '精选牛皮/织物' : '精选面料'),
+        warmth: llmItem.warmth,
+        silhouette: llmItem.silhouette,
+        style: llmItem.style,
+        occasions: llmItem.occasions,
+        artSpec: {
+          shape,
+          color: color.hex,
+          secondary: '',
+          pattern: llmItem.pattern,
+        },
+        confidence: 96,
+        reasons,
+        box_2d: llmItem.box_2d || null,
+        croppedFromOutfit,
+        cutoutReliable,
+        imageDataUrl: itemImageDataUrl,
+        cutoutDataUrl,
+        useCutout: cutoutReliable,
+        engineLabel: `${providerLabel} + 智能抠图`,
+        llmError: '',
+      };
+    });
+
+    return {
+      items: results,
+      sceneType: llmRes.sceneType || (isMulti ? 'outfit' : 'flatlay'),
+      outfitName: llmRes.outfitName || '',
+      sourceImageDataUrl: loaded.imageDataUrl,
+      engineLabel: `${providerLabel} + 智能抠图`,
+      llmError: '',
+    };
+  }
+
+  // Path B: Local pixel CV fallback (no API key or API call failed)
   let cutoutDataUrl = loaded.imageDataUrl;
   if (cvResult.cutoutReliable && !cvResult.segmentation.alreadyTransparent) {
     cutoutDataUrl = buildCutoutDataUrl(
-      loaded.displayCanvas,
-      cvResult.segmentation.mask,
+      loaded.workCanvas || loaded.displayCanvas,
+      cvResult.segmentation.alphaMask || cvResult.segmentation.mask,
       loaded.width,
-      loaded.height
+      loaded.height,
+      { trim: true, maxDim: 520 }
     );
+  } else if (!cvResult.cutoutReliable) {
+    cvResult.reasons.push('背景较复杂，已保留原图（启用 Gemini 可自动拆出全身多件单品并精准抠图）');
   }
 
-  let engineLabel = '内置像素视觉引擎';
-  const llmRes = await analyzeWithVisionLLM(loaded.imageDataUrl, fileName, apiConfig);
-  const llm = llmRes && llmRes.ok ? llmRes.data : null;
-  if (llm && llm.category) {
-    const providerLabel = llmRes.provider === 'gemini' ? `Gemini (${llmRes.model})` : `AI (${llmRes.model})`;
-    engineLabel = `${providerLabel} + 像素抠图`;
-    cvResult.name = llm.name || cvResult.name;
-    if (['外套', '上装', '下装', '连衣裙', '鞋履', '包袋', '配饰'].includes(llm.category)) {
-      cvResult.category = llm.category;
-    }
-    if (llm.subCategory) cvResult.subCategory = llm.subCategory;
-    if (Array.isArray(llm.seasons)) {
-      const validSeasons = llm.seasons.filter(s => ['春', '夏', '秋', '冬'].includes(s));
-      if (validSeasons.length > 0) cvResult.seasons = validSeasons;
-    }
-    if (typeof llm.colorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(llm.colorHex.trim())) {
-      const hex = llm.colorHex.trim().toUpperCase();
-      const r = parseInt(hex.slice(1, 3), 16);
-      const g = parseInt(hex.slice(3, 5), 16);
-      const b = parseInt(hex.slice(5, 7), 16);
-      const matched = matchNamedColor(r, g, b);
-      cvResult.color = {
-        ...cvResult.color,
-        hex,
-        family: matched.family,
-        tone: matched.tone,
-        name: llm.colorName || matched.name,
-      };
-    } else if (llm.colorName) {
-      cvResult.color.name = llm.colorName;
-    }
-    if (['纯色', '条纹', '格纹', '印花'].includes(llm.pattern)) cvResult.pattern = llm.pattern;
-    if (llm.fabric) cvResult.fabric = llm.fabric;
-    if (llm.warmth >= 1 && llm.warmth <= 5) cvResult.warmth = Math.round(llm.warmth);
-    if (['slim', 'regular', 'oversized'].includes(llm.silhouette)) cvResult.silhouette = llm.silhouette;
-    if (['极简通勤', '法式松弛', '智性学院', '日常休闲', '轻礼场合'].includes(llm.style)) cvResult.style = llm.style;
-    if (Array.isArray(llm.occasions)) {
-      const validOcc = llm.occasions.filter(o => ['日常通勤', '商务会议', '周末漫步', '约会聚餐', '差旅出行'].includes(o));
-      if (validOcc.length > 0) cvResult.occasions = validOcc;
-    }
-    cvResult.confidence = 96;
-    cvResult.reasons.unshift(`已由 ${providerLabel} 完成高精度多模态语义识别`);
-  } else if (llmRes && !llmRes.ok) {
+  if (llmRes && !llmRes.ok) {
     cvResult.reasons.unshift(`外部模型暂未生效（${llmRes.error}），已自动回退本地像素引擎`);
   }
 
-  return {
+  const singleItem = {
     ...cvResult,
+    croppedFromOutfit: false,
     imageDataUrl: loaded.imageDataUrl,
     cutoutDataUrl,
     useCutout: cvResult.cutoutReliable,
-    engineLabel,
+    engineLabel: '内置像素视觉引擎',
+    llmError: llmRes && !llmRes.ok ? llmRes.error : '',
+  };
+
+  return {
+    items: [singleItem],
+    sceneType: cvResult.cutoutReliable ? 'flatlay' : 'complex',
+    outfitName: '',
+    sourceImageDataUrl: loaded.imageDataUrl,
+    engineLabel: '内置像素视觉引擎',
     llmError: llmRes && !llmRes.ok ? llmRes.error : '',
   };
 }
+
+async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig = null) {
+  const res = await recognizeImageItems(fileOrDataUrl, fileName, apiConfig);
+  const primary = res.items[0];
+  return {
+    ...primary,
+    items: res.items,
+    sceneType: res.sceneType,
+    outfitName: res.outfitName,
+    sourceImageDataUrl: res.sourceImageDataUrl,
+  };
+}
+
 
 
 // --- ai-engine.js ---
@@ -5409,6 +6518,7 @@ const appState = {
     open: false,
     tab: 'photo', // photo | manual | notion
     analyzing: false,
+    saveAsOutfit: true,
     drafts: [],
     manualForm: {
       name: '',
@@ -5531,23 +6641,37 @@ function scheduleCloudSync() {
 
 async function hydrateMissingCloudImages() {
   let updatedAny = false;
-  for (const item of appState.items) {
-    if (!item.imagePath || item.imageDataUrl || hydratingPaths.has(item.imagePath)) continue;
-    hydratingPaths.add(item.imagePath);
+  const fetchOne = async (path) => {
+    if (!path || hydratingPaths.has(path)) return '';
+    hydratingPaths.add(path);
     try {
-      let dataUrl = await getCachedImage(item.imagePath);
+      let dataUrl = await getCachedImage(path);
       if (!dataUrl && appState.syncConfig?.token) {
-        dataUrl = await fetchPrivateImageAsDataUrl(appState.syncConfig, item.imagePath);
-        if (dataUrl) await setCachedImage(item.imagePath, dataUrl);
+        dataUrl = await fetchPrivateImageAsDataUrl(appState.syncConfig, path);
+        if (dataUrl) await setCachedImage(path, dataUrl);
       }
+      return dataUrl || '';
+    } catch {
+      return '';
+    } finally {
+      hydratingPaths.delete(path);
+    }
+  };
+
+  for (const item of appState.items) {
+    if (item.imagePath && !item.imageDataUrl) {
+      const dataUrl = await fetchOne(item.imagePath);
       if (dataUrl) {
         item.imageDataUrl = dataUrl;
         updatedAny = true;
       }
-    } catch {
-      // keep silent; fallback silhouette renders cleanly
-    } finally {
-      hydratingPaths.delete(item.imagePath);
+    }
+    if (item.cutoutPath && !item.cutoutDataUrl) {
+      const cutUrl = await fetchOne(item.cutoutPath);
+      if (cutUrl) {
+        item.cutoutDataUrl = cutUrl;
+        updatedAny = true;
+      }
     }
   }
   if (updatedAny) render();
@@ -6118,16 +7242,30 @@ async function handleIncomingFiles(fileList) {
   render();
 
   const newDrafts = [];
+  const multiSummaries = [];
   for (const file of files.slice(0, 8)) {
     try {
-      const rec = await recognizeImageFile(file, file.name, appState.apiConfig);
-      newDrafts.push({
-        draftId: uid('draft'),
-        fileName: file.name,
-        ...rec,
-        brand: '',
-        price: '',
-      });
+      const res = await recognizeImageItems(file, file.name, appState.apiConfig);
+      const detectedItems = Array.isArray(res?.items) && res.items.length > 0 ? res.items : [];
+      const groupId = uid('grp');
+      for (let i = 0; i < detectedItems.length; i++) {
+        const rec = detectedItems[i];
+        newDrafts.push({
+          draftId: uid('draft'),
+          fileName: file.name,
+          sourceGroupId: groupId,
+          sourceGroupSize: detectedItems.length,
+          sourceIndex: i + 1,
+          sourceOutfitName: res.outfitName || '',
+          ...rec,
+          brand: '',
+          price: '',
+        });
+      }
+      if (detectedItems.length > 1) {
+        const cats = detectedItems.map(it => it.subCategory || it.category).join('、');
+        multiSummaries.push(`已从图片智能拆出 ${detectedItems.length} 件单品（${cats}）`);
+      }
     } catch {
       showToast(`「${file.name}」读取失败，已跳过`, 'error');
     }
@@ -6135,6 +7273,9 @@ async function handleIncomingFiles(fileList) {
 
   appState.uploadModal.drafts.push(...newDrafts);
   appState.uploadModal.analyzing = false;
+  if (multiSummaries.length > 0) {
+    showToast(multiSummaries[0]);
+  }
   render();
 }
 
@@ -6149,14 +7290,22 @@ async function handleSamplePresetRecognize(presetKey) {
   await new Promise(r => setTimeout(r, 120));
   const sample = renderSampleDropImage(preset);
   if (sample) {
-    const rec = await recognizeImageFile(sample.dataUrl, sample.fileName, appState.apiConfig);
-    appState.uploadModal.drafts.push({
-      draftId: uid('draft'),
-      fileName: sample.fileName,
-      ...rec,
-      brand: 'Atelier Sample',
-      price: '',
-    });
+    const res = await recognizeImageItems(sample.dataUrl, sample.fileName, appState.apiConfig);
+    const groupId = uid('grp');
+    for (let i = 0; i < (res.items || []).length; i++) {
+      const rec = res.items[i];
+      appState.uploadModal.drafts.push({
+        draftId: uid('draft'),
+        fileName: sample.fileName,
+        sourceGroupId: groupId,
+        sourceGroupSize: res.items.length,
+        sourceIndex: i + 1,
+        sourceOutfitName: res.outfitName || '',
+        ...rec,
+        brand: 'Atelier Sample',
+        price: '',
+      });
+    }
   }
   appState.uploadModal.analyzing = false;
   render();
@@ -6167,6 +7316,8 @@ function commitUploadDrafts() {
   if (!drafts.length) return;
   const now = touchNow();
   let addedCount = 0;
+  const groupCommitted = new Map();
+
   for (const d of drafts) {
     const newItem = {
       id: uid('item'),
@@ -6196,12 +7347,57 @@ function commitUploadDrafts() {
     };
     appState.items.unshift(newItem);
     addedCount++;
+
+    if (d.sourceGroupId) {
+      if (!groupCommitted.has(d.sourceGroupId)) {
+        groupCommitted.set(d.sourceGroupId, { outfitName: d.sourceOutfitName || '', items: [] });
+      }
+      groupCommitted.get(d.sourceGroupId).items.push(newItem);
+    }
   }
+
+  let createdOutfits = 0;
+  if (appState.uploadModal.saveAsOutfit) {
+    for (const grp of groupCommitted.values()) {
+      if (grp.items.length < 2) continue;
+      const seasonCounts = {};
+      for (const it of grp.items) {
+        for (const s of (it.seasons || [])) seasonCounts[s] = (seasonCounts[s] || 0) + 1;
+      }
+      const sharedSeasons = SEASONS.filter(s => (seasonCounts[s] || 0) >= Math.ceil(grp.items.length * 0.5));
+      const avgWarmth = grp.items.reduce((acc, it) => acc + (it.warmth || 2), 0) / grp.items.length;
+      const tempRange = avgWarmth >= 3.5 ? [4, 14] : (avgWarmth <= 1.6 ? [22, 32] : [14, 24]);
+      const primaryStyle = grp.items[0]?.style || '日常休闲';
+      const primaryOcc = grp.items[0]?.occasions?.[0] || '日常通勤';
+      const fallbackName = grp.items.slice(0, 2).map(it => it.subCategory || it.name).join(' × ') + '穿搭';
+      appState.outfits.unshift({
+        id: uid('outfit'),
+        name: grp.outfitName || fallbackName,
+        itemIds: grp.items.map(it => it.id),
+        seasons: sharedSeasons.length ? sharedSeasons : ['春', '秋'],
+        occasion: primaryOcc,
+        style: primaryStyle,
+        tempRange,
+        rating: 5,
+        wearCount: 0,
+        lastWorn: '',
+        notes: '由全身穿搭照自动拆出并关联建档',
+        createdAt: now,
+        updatedAt: now,
+      });
+      createdOutfits++;
+    }
+  }
+
   appState.uploadModal.drafts = [];
   appState.uploadModal.open = false;
   appState.activeTab = 'items';
   persistState();
-  showToast(`已成功识别并入库 ${addedCount} 件新单品`);
+  showToast(
+    createdOutfits > 0
+      ? `已成功入库 ${addedCount} 件单品，并同步创建 ${createdOutfits} 套关联搭配`
+      : `已成功识别并入库 ${addedCount} 件新单品`
+  );
   render();
 }
 
@@ -7459,7 +8655,7 @@ function renderUploadModal() {
             </div>
 
             <div class="p-3 rounded-xl bg-[var(--content,var(--background))] border border-dashed border-[var(--border)] text-center text-xs text-[var(--muted-foreground)]">
-              亦可直接把电脑文件夹里的衣物照片拖入页面任意位置，或按 Ctrl/Cmd + V 粘贴图片，端侧像素 CV 将自动完成产品名、7 大分类、适穿季节、主色与智能抠图。
+              支持单件平铺照与全身穿搭/对镜自拍照：启用 Gemini 后可自动拆出同图全部单品（如 T 恤、牛仔裤、鞋子），并逐件精准定位与智能抠图。
             </div>
 
             <!-- One-click Pixel Sample Recognition Tests -->
@@ -7477,11 +8673,17 @@ function renderUploadModal() {
 
             ${u.analyzing ? `
               <div class="p-6 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-center space-y-2">
-                <div class="text-sm font-medium text-[var(--primary)]">正在解析图像轮廓、色彩聚类与面料纹理...</div>
+                <div class="text-sm font-medium text-[var(--primary)]">正在识别图片中的全部服饰单品、精准定位并智能抠图...</div>
               </div>
             ` : ''}
 
-            ${u.drafts.length > 0 ? `
+            ${u.drafts.length > 0 ? (() => {
+              const groupCounts = {};
+              for (const dr of u.drafts) {
+                if (dr.sourceGroupId) groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
+              }
+              const multiOutfitGroupCount = Object.values(groupCounts).filter(c => c >= 2).length;
+              return `
               <div class="space-y-3 pt-2 border-t border-[var(--border)]">
                 <div class="flex items-center justify-between">
                   <h3 class="text-sm font-semibold text-[var(--foreground)]">识别结果核对（${u.drafts.length} 件待入库）</h3>
@@ -7493,13 +8695,18 @@ function renderUploadModal() {
                       <div class="relative aspect-[4/5] studio-frame ${d.useCutout ? 'cutout-checker' : ''} rounded-xl overflow-hidden flex items-center justify-center p-2">
                         <img src="${uiEsc(d.useCutout ? d.cutoutDataUrl : d.imageDataUrl)}" alt="${uiEsc(d.name)}" class="max-h-full max-w-full object-contain" />
                         <span class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--success)] tabular-nums">置信度 ${d.confidence}%</span>
+                        ${d.sourceGroupSize > 1 ? `<span class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)]">同图拆出 ${d.sourceIndex}/${d.sourceGroupSize}</span>` : ''}
                       </div>
                       ${d.cutoutReliable ? `
                         <div class="flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5">
                           <button type="button" class="flex-1 py-1 rounded text-xs ${d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="1">智能抠图</button>
-                          <button type="button" class="flex-1 py-1 rounded text-xs ${!d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="0">原图</button>
+                          <button type="button" class="flex-1 py-1 rounded text-xs ${!d.useCutout ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold' : ''}" data-action="draft-cutout" data-idx="${idx}" data-val="0">${d.croppedFromOutfit ? '单品裁切' : '原图'}</button>
                         </div>
-                      ` : ''}
+                      ` : `
+                        <div class="text-center text-[11px] text-[var(--muted-foreground)] py-1 px-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+                          ${d.croppedFromOutfit ? '已自动精准裁切单品' : '复杂背景 · 已保留原图'}
+                        </div>
+                      `}
                     </div>
 
                     <div class="sm:col-span-8 space-y-2.5">
@@ -7554,12 +8761,20 @@ function renderUploadModal() {
                   </div>
                 `).join('')}
 
+                ${multiOutfitGroupCount > 0 ? `
+                  <label class="flex items-center gap-2 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
+                    <input type="checkbox" ${u.saveAsOutfit ? 'checked' : ''} class="accent-[var(--primary)]" data-action="toggle-upload-save-outfit" />
+                    <span>同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</span>
+                  </label>
+                ` : ''}
+
                 <div class="flex items-center justify-end gap-2 pt-2">
                   <button type="button" class="btn-secondary" data-action="close-upload">稍后再说</button>
                   <button type="button" class="btn-primary px-5 py-2.5" data-action="commit-drafts">确认全部入库 (${u.drafts.length} 件)</button>
                 </div>
               </div>
-            ` : ''}
+              `;
+            })() : ''}
           </div>
         ` : activeSubTab === 'manual' ? `
           <form id="manual-item-form" class="space-y-3">
@@ -8979,6 +10194,8 @@ function bindEvents() {
     } else if (action === 'draft-warmth') {
       const d = appState.uploadModal.drafts[Number(t.dataset.idx)];
       if (d) { d.warmth = Math.max(1, Math.min(5, Number(t.value) || 2)); }
+    } else if (action === 'toggle-upload-save-outfit') {
+      appState.uploadModal.saveAsOutfit = Boolean(t.checked);
     } else if (action === 'ai-provider-change') {
       const draft = getAiDraftConfigFromDom();
       const nextProvider = t.value === 'openai' ? 'openai' : 'gemini';

@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { analyzeImagePixels, analyzeWithVisionLLM } from '../src/vision-engine.js';
+import {
+  analyzeImagePixels,
+  analyzeWithVisionLLM,
+  segmentForeground,
+  segmentGarmentInBox,
+  normalizeBox2d,
+  normalizeVisionLLMOutput,
+} from '../src/vision-engine.js';
 import { STARTER_ITEMS, STARTER_OUTFITS } from '../src/starter-data.js';
 import {
   scoreOutfit,
@@ -547,4 +554,159 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: GitHub sync cache-busting, multi-409 recovery & no-op commit skip');
 }
 
-console.log('\nALL 18 TESTS PASSED!');
+// 19. Multi-Item Outfit Vision LLM Parsing, box_2d Normalization, Sorting & Duplicate IoU Suppression
+{
+  assert.deepEqual(normalizeBox2d([0.22, 0.37, 0.48, 0.62]), [220, 370, 480, 620], '0..1 float boxes auto-scale to 0..1000');
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                sceneType: 'outfit',
+                outfitName: '藏蓝T恤浅蓝牛仔清爽日常Look',
+                items: [
+                  {
+                    name: '白色极简低帮板鞋',
+                    category: '鞋履',
+                    subCategory: '运动鞋',
+                    seasons: ['春', '夏', '秋', '冬'],
+                    colorName: '纯白',
+                    colorHex: '#F2F2EE',
+                    pattern: '纯色',
+                    fabric: '头层牛皮',
+                    warmth: 2,
+                    silhouette: 'regular',
+                    style: '日常休闲',
+                    occasions: ['周末漫步', '日常通勤'],
+                    box_2d: [740, 440, 830, 635],
+                    reason: '洁白圆头低帮休闲板鞋',
+                  },
+                  {
+                    name: '浅蓝水洗直筒牛仔裤',
+                    category: '下装',
+                    subCategory: '牛仔裤',
+                    seasons: ['春', '夏', '秋', '冬'],
+                    colorName: '浅丹宁蓝',
+                    colorHex: '#9BA9B8',
+                    pattern: '纯色',
+                    fabric: '水洗丹宁',
+                    warmth: 3,
+                    silhouette: 'regular',
+                    style: '日常休闲',
+                    occasions: ['日常通勤', '周末漫步'],
+                    box_2d: [465, 410, 765, 620],
+                    reason: '浅色做旧直筒牛仔长裤',
+                  },
+                  {
+                    name: '藏蓝圆领纯棉短袖T恤',
+                    category: '上装',
+                    subCategory: 'T恤',
+                    seasons: ['夏', '春'],
+                    colorName: '藏青',
+                    colorHex: '#212B40',
+                    pattern: '纯色',
+                    fabric: '精梳纯棉',
+                    warmth: 1,
+                    silhouette: 'regular',
+                    style: '日常休闲',
+                    occasions: ['日常通勤', '周末漫步'],
+                    box_2d: [220, 375, 485, 625],
+                    reason: '合身纯色藏青短袖棉T',
+                  },
+                  // Intentional near-duplicate detection of same T-shirt (should be deduplicated by IoU > 0.72)
+                  {
+                    name: '藏青短袖T恤（重复框）',
+                    category: '上装',
+                    subCategory: 'T恤',
+                    seasons: ['夏'],
+                    colorName: '藏青',
+                    colorHex: '#212B40',
+                    box_2d: [225, 380, 480, 620],
+                  },
+                ],
+              }),
+            }],
+          },
+        }],
+      };
+    },
+  });
+  try {
+    const res = await analyzeWithVisionLLM(
+      'data:image/jpeg;base64,AAAA',
+      'elevator_selfie.jpg',
+      { enabled: true, provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AQ.test_key' }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.sceneType, 'outfit');
+    assert.equal(res.outfitName, '藏蓝T恤浅蓝牛仔清爽日常Look');
+    assert.equal(res.items.length, 3, 'Should keep 3 distinct items (T-shirt, jeans, sneakers) and deduplicate overlap');
+    assert.deepEqual(res.items.map(i => i.category), ['上装', '下装', '鞋履'], 'Items must be ordered top-to-bottom');
+    assert.deepEqual(res.items[0].box_2d, [220, 375, 485, 625]);
+    assert.equal(res.data.name, '藏蓝圆领纯棉短袖T恤', 'Primary .data stays backward compatible');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const legacySingle = normalizeVisionLLMOutput({ name: '米白衬衫', category: '上装' });
+  assert.equal(legacySingle.items.length, 1);
+  console.log('PASS: Multi-item outfit Vision LLM extraction, sorting & duplicate IoU suppression');
+}
+
+// 20. Garment-Aware Box Cutout (Single Garment + 2-Shoe Pair on Multi-Color Background)
+{
+  // A. Navy T-shirt on complex multi-tone elevator background (wood left/right, dark frame, light floor)
+  const w = 140, h = 160;
+  const buf = createCanvasBuffer(w, h, [168, 146, 128]); // Wood wall
+  paintRect(buf, w, h, 0, 0, 26, h - 1, [62, 64, 68]); // Left metal frame
+  paintRect(buf, w, h, 114, 0, w - 1, h - 1, [62, 64, 68]); // Right metal frame
+  paintRect(buf, w, h, 26, 128, 114, h - 1, [225, 210, 185]); // Light floor / pants below
+  // Navy T-shirt strictly inside inner box (30..110, 26..126)
+  paintRect(buf, w, h, 34, 34, 106, 72, [28, 40, 66]); // Sleeves
+  paintRect(buf, w, h, 46, 30, 94, 122, [28, 40, 66]); // Torso
+
+  const resTop = segmentGarmentInBox(buf, w, h, { x0: 30, y0: 26, x1: 110, y1: 126 }, { targetRgb: [28, 40, 66], category: '上装' });
+  assert.equal(resTop.cutoutReliable, true, 'T-shirt in box should produce reliable cutout');
+  assert.equal(resTop.outerBorderTouch, 0, 'Cutout must not leak to outer frame border');
+  assert.equal(resTop.mask[75 * w + 70], 1, 'Center of T-shirt must be foreground');
+  assert.equal(resTop.mask[10 * w + 10], 0, 'Outer metal frame must be transparent');
+  assert.equal(resTop.mask[145 * w + 70], 0, 'Bottom background below hem must be transparent');
+
+  // B. Pair of white sneakers on dark + beige checkered elevator floor (must preserve BOTH shoes!)
+  const sw = 140, sh = 90;
+  const sbuf = createCanvasBuffer(sw, sh, [34, 34, 36]); // Dark baseboard
+  paintRect(sbuf, sw, sh, 0, 52, sw - 1, sh - 1, [196, 174, 146]); // Beige floor tile
+  paintRect(sbuf, sw, sh, 56, 48, 84, sh - 1, [30, 30, 34]); // Center dark tile stripe
+  paintRect(sbuf, sw, sh, 28, 22, 56, 66, [242, 242, 238]); // Left white sneaker
+  paintRect(sbuf, sw, sh, 84, 22, 112, 66, [242, 242, 238]); // Right white sneaker
+
+  const resShoes = segmentGarmentInBox(sbuf, sw, sh, { x0: 22, y0: 16, x1: 118, y1: 72 }, { targetRgb: [242, 242, 238], category: '鞋履' });
+  assert.equal(resShoes.cutoutReliable, true, 'Sneaker pair in box should produce reliable cutout');
+  assert.equal(resShoes.mask[44 * sw + 42], 1, 'Left sneaker center must be kept');
+  assert.equal(resShoes.mask[44 * sw + 98], 1, 'Right sneaker center must be kept');
+  assert.equal(resShoes.mask[44 * sw + 70], 0, 'Dark floor gap between shoes must be removed');
+  console.log('PASS: Garment-aware OKLab box cutout isolates T-shirt & dual-component sneaker pair cleanly');
+}
+
+// 21. Complex Multi-Zone Background Rejection Without Box (Prevents Mangled Elevator Cutouts)
+{
+  const w = 160, h = 200;
+  const buf = createCanvasBuffer(w, h, [160, 140, 122]); // Wood
+  paintRect(buf, w, h, 0, 0, 36, h - 1, [50, 52, 56]); // Dark left elevator frame
+  paintRect(buf, w, h, 124, 0, w - 1, h - 1, [90, 94, 98]); // Metallic right door
+  paintRect(buf, w, h, 36, 0, 124, 42, [238, 240, 242]); // Bright ceiling
+  paintRect(buf, w, h, 36, 152, 124, h - 1, [26, 26, 28]); // Dark floor border
+  paintRect(buf, w, h, 62, 56, 98, 145, [30, 42, 68]); // Person in center
+
+  const seg = segmentForeground(buf, w, h);
+  assert.equal(seg.cutoutReliable, false, 'Chaotic real-world scenery without box_2d must reject unreliable flood-fill cutout');
+  console.log('PASS: Chaotic real-world background safely rejects unreliable full-frame cutout');
+}
+
+console.log('\nALL 21 TESTS PASSED!');
+
