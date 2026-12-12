@@ -1149,7 +1149,110 @@ function extractGeminiGeneratedImage(json) {
   return '';
 }
 
-export async function generateOutfitLookImage(outfit, items, apiConfig) {
+export const LOOK_STYLE_PRESETS = [
+  {
+    id: 'minimal_urban',
+    label: '极简都市男装',
+    prompt: 'Minimalist contemporary urban menswear editorial lookbook aesthetic, understated COS / Theory / Margaret Howell styling, crisp fabric texture and refined silhouette.',
+  },
+  {
+    id: 'korean_relaxed',
+    label: '韩系松弛街拍',
+    prompt: 'Modern Seoul clean-fit relaxed menswear street-style aesthetic, effortless layering, natural drape, soft editorial daylight.',
+  },
+  {
+    id: 'old_money',
+    label: '老钱静奢画报',
+    prompt: 'Quiet luxury old-money menswear lookbook aesthetic, Loro Piana / Brunello Cucinelli refined tailoring and rich natural textile texture.',
+  },
+  {
+    id: 'cityboy',
+    label: '日系 Cityboy',
+    prompt: 'Tokyo Popeye / Beams inspired Cityboy menswear lookbook aesthetic, relaxed balanced proportions, casual refined urban vibe.',
+  },
+  {
+    id: 'smart_business',
+    label: '都市商务质感',
+    prompt: 'Sharp modern executive smart-casual menswear editorial, crisp structured silhouette, confident understated metropolitan polish.',
+  },
+];
+
+export const LOOK_SCENE_PRESETS = [
+  {
+    id: 'studio_grey',
+    label: '极简浅灰棚拍',
+    prompt: 'Clean minimalist soft light-grey architectural studio wall and subtle matte concrete floor, soft diffused natural daylight.',
+  },
+  {
+    id: 'urban_street',
+    label: '城市建筑街拍',
+    prompt: 'Minimalist modern urban street background with clean architectural concrete and stone facade, soft overcast daylight, shallow depth of field.',
+  },
+  {
+    id: 'warm_interior',
+    label: '自然光室内',
+    prompt: 'Minimalist warm sunlit contemporary interior with off-white plaster wall, pale oak floor, and soft natural window light.',
+  },
+  {
+    id: 'mirror_ootd',
+    label: '极简试衣镜',
+    prompt: 'Clean full-length minimalist boutique dressing mirror OOTD composition, uncluttered neutral interior, crisp natural lighting.',
+  },
+];
+
+export const LOOK_FRAMING_PRESETS = [
+  {
+    id: 'full_no_face',
+    label: '全身无脸',
+    prompt: 'Full-body standing portrait cropped cleanly below the chin/neck so focus stays entirely on garment drape, proportions, and footwear, full outfit from collar to shoes visible.',
+  },
+  {
+    id: 'full_editorial',
+    label: '全身杂志画报',
+    prompt: 'Full-body standing fashion editorial portrait of a modern Asian male model in a relaxed natural pose, full outfit from head/shoulders to shoes cleanly visible.',
+  },
+  {
+    id: 'three_quarter',
+    label: '七分身质感',
+    prompt: 'Three-quarter length menswear lookbook framing from collar to mid-calf, highlighting layering, fabric grain, drape, and waist proportions.',
+  },
+];
+
+export const DEFAULT_LOOK_OPTIONS = {
+  stylePreset: 'minimal_urban',
+  scenePreset: 'studio_grey',
+  framingPreset: 'full_no_face',
+  customPrompt: '',
+};
+
+export function buildLookGenerationPrompt(outfit, items, lookOptions = {}) {
+  const opts = { ...DEFAULT_LOOK_OPTIONS, ...(lookOptions || {}) };
+  const styleObj = LOOK_STYLE_PRESETS.find(p => p.id === opts.stylePreset) || LOOK_STYLE_PRESETS[0];
+  const sceneObj = LOOK_SCENE_PRESETS.find(p => p.id === opts.scenePreset) || LOOK_SCENE_PRESETS[0];
+  const framingObj = LOOK_FRAMING_PRESETS.find(p => p.id === opts.framingPreset) || LOOK_FRAMING_PRESETS[0];
+  const extra = String(opts.customPrompt || '').trim();
+
+  const list = (items || []).filter(Boolean);
+  const itemDescriptions = list.map((it, idx) => {
+    const color = it.color?.name ? `${it.color.name}` : '';
+    const fabric = it.fabric ? `，${it.fabric}` : '';
+    const sil = it.silhouette === 'oversized' ? '宽松版型' : (it.silhouette === 'slim' ? '修身版型' : '合身直筒版型');
+    return `${idx + 1}. [${it.category}] ${it.name}（${color}${fabric}，${sil}）`;
+  }).join('\n');
+
+  return [
+    `High-resolution commercial menswear editorial lookbook photograph (vertical 3:4 framing).`,
+    `Framing: ${framingObj.prompt}`,
+    `A slender modern Asian male model wearing this exact complete outfit together (faithfully matching the colors, fabrics, cuts, and details of all attached garment reference images):`,
+    itemDescriptions,
+    `Style & mood: ${styleObj.prompt} Outfit context: ${outfit?.style || '极简通勤'}, ${outfit?.occasion || '日常通勤'}.`,
+    `Setting & lighting: ${sceneObj.prompt}`,
+    extra ? `Additional styling direction: ${extra}` : '',
+    `Strict quality rules: realistic fabric folds and stitching, natural lighting, no text, no watermarks, no overlaid logos.`,
+  ].filter(Boolean).join('\n');
+}
+
+export async function generateOutfitLookImage(outfit, items, apiConfig, lookOptions = {}) {
   if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) {
     throw new Error('请先在设置中配置并启用 Google Gemini API Key，即可一键 AI 生成搭配 Look 效果图');
   }
@@ -1158,18 +1261,7 @@ export async function generateOutfitLookImage(outfit, items, apiConfig) {
     throw new Error('该搭配暂无关联单品，请先添加至少 1 件单品');
   }
 
-  const itemDescriptions = list.map((it, idx) => {
-    const color = it.color?.name ? `${it.color.name}` : '';
-    const fabric = it.fabric ? `，${it.fabric}` : '';
-    const sil = it.silhouette === 'oversized' ? '宽松版型' : (it.silhouette === 'slim' ? '修身版型' : '合身直筒版型');
-    return `${idx + 1}. [${it.category}] ${it.name}（${color}${fabric}，${sil}）`;
-  }).join('\n');
-
-  const prompt = `Minimalist contemporary urban menswear editorial lookbook photograph (full-body standing portrait, cropped cleanly below the chin/neck so focus stays on garment drape, proportions, and texture).
-A slender modern Asian male model wearing this exact complete outfit together (faithfully matching the colors, fabrics, cuts, and details of all attached garment reference images):
-${itemDescriptions}
-Style & mood: ${outfit?.style || '极简通勤'}, ${outfit?.occasion || '日常通勤'}, understated COS / Theory / Margaret Howell menswear lookbook aesthetic.
-Setting: Clean minimalist soft light-grey architectural studio wall and subtle matte concrete floor, natural soft daylight, crisp fabric texture, high-resolution commercial fashion photography, vertical 3:4 framing, full outfit from collar to shoes visible, no text, no logos, no watermarks.`;
+  const prompt = buildLookGenerationPrompt(outfit, list, lookOptions);
 
   const provider = apiConfig.provider || 'gemini';
   const apiKey = apiConfig.apiKey.trim();

@@ -295,4 +295,111 @@ html, body {
   border-color: color-mix(in srgb, #ef4444 30%, transparent);
 }
 
+/* Foldable & mobile thumb-friendly horizontal strips */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Dynamic zoomable gallery grids (pinch-to-zoom + stepper controls) */
+.zoomable-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--grid-cols, 2), minmax(0, 1fr));
+  gap: var(--grid-gap, 0.75rem);
+  transition: gap 160ms ease;
+}
+
+/* High-density / zoomed-out compact card mode keeps garment & Look photos clean */
+.zoom-density-compact .card-meta-pad {
+  padding: 0.45rem 0.5rem !important;
+  gap: 0.25rem !important;
+}
+.zoom-density-compact .card-secondary-row,
+.zoom-density-compact .card-hover-actions {
+  display: none !important;
+}
+.zoom-density-compact .card-title {
+  font-size: 0.72rem !important;
+  line-height: 1.25 !important;
+}
+.zoom-density-compact .card-badge-compact {
+  padding: 0.1rem 0.38rem !important;
+  font-size: 0.65rem !important;
+}
+.zoom-density-compact .card-img-frame {
+  padding: 0.35rem !important;
+}
+
+/* Zoom stepper pill */
+.zoom-stepper {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border);
+  background-color: var(--content, var(--background));
+  padding: 0.125rem;
+  gap: 0.125rem;
+}
+.zoom-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 26px;
+  border-radius: 0.45rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--foreground);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+.zoom-stepper-btn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+.zoom-stepper-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Foldable unfolded inner screen (600px–1180px): comfortable dual-pane & wider drawers */
+@media (min-width: 600px) and (max-width: 1180px) {
+  .drawer-scroll {
+    max-width: min(540px, 84vw) !important;
+  }
+  .modal-scroll {
+    max-width: min(680px, 92vw) !important;
+  }
+  .foldable-split-2 {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 1rem;
+  }
+  .foldable-left-5 {
+    grid-column: span 5 / span 5;
+  }
+  .foldable-right-7 {
+    grid-column: span 7 / span 7;
+  }
+  .foldable-left-6 {
+    grid-column: span 6 / span 6;
+  }
+  .foldable-right-6 {
+    grid-column: span 6 / span 6;
+  }
+}
+
+.lightbox-stage {
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.lightbox-img {
+  transition: transform 160ms ease;
+  transform-origin: center center;
+}
+
+
 

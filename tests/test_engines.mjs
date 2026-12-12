@@ -19,6 +19,10 @@ import {
   DEFAULT_AI_CONFIG,
   testAiConnection,
   generateOutfitLookImage,
+  LOOK_STYLE_PRESETS,
+  LOOK_SCENE_PRESETS,
+  LOOK_FRAMING_PRESETS,
+  buildLookGenerationPrompt,
 } from '../src/ai-engine.js';
 import { encodeQrMatrix } from '../src/qrcode.js';
 import { parseNotionCsvAndTsv } from '../src/notion-importer.js';
@@ -875,5 +879,31 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Gemini AI Lookbook generator attaches garment references & handles model fallback');
 }
 
-console.log('\nALL 23 TESTS PASSED!');
+// 24. Look Generation Style / Scene / Framing Options & Custom Prompt Builder
+{
+  assert.ok(LOOK_STYLE_PRESETS.length >= 5, 'Should offer at least 5 Look style presets');
+  assert.ok(LOOK_SCENE_PRESETS.length >= 4, 'Should offer at least 4 Look scene presets');
+  assert.ok(LOOK_FRAMING_PRESETS.length >= 3, 'Should offer at least 3 Look framing presets');
+
+  const prompt = buildLookGenerationPrompt(
+    { name: '秋日静奢通勤', style: '老钱静奢', occasion: '商务会议' },
+    [
+      { name: '燕麦羊绒针织衫', category: '上装', color: { name: '燕麦色' }, fabric: '羊绒', silhouette: 'regular' },
+      { name: '炭灰羊毛西裤', category: '下装', color: { name: '深炭灰' }, fabric: '精纺羊毛', silhouette: 'slim' },
+    ],
+    {
+      stylePreset: 'old_money',
+      scenePreset: 'urban_street',
+      framingPreset: 'three_quarter',
+      customPrompt: '背黑色极简托特包',
+    }
+  );
+  assert.ok(prompt.includes('Quiet luxury old-money'), 'Should inject selected style preset');
+  assert.ok(prompt.includes('urban street'), 'Should inject selected scene preset');
+  assert.ok(prompt.includes('Three-quarter length'), 'Should inject selected framing preset');
+  assert.ok(prompt.includes('背黑色极简托特包'), 'Should inject custom styling direction');
+  console.log('PASS: Look generation style/scene/framing options & custom prompt builder');
+}
+
+console.log('\nALL 24 TESTS PASSED!');
 

@@ -375,6 +375,112 @@ html, body {
   color: #b91c1c;
   border-color: color-mix(in srgb, #ef4444 30%, transparent);
 }
+
+/* Foldable & mobile thumb-friendly horizontal strips */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Dynamic zoomable gallery grids (pinch-to-zoom + stepper controls) */
+.zoomable-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--grid-cols, 2), minmax(0, 1fr));
+  gap: var(--grid-gap, 0.75rem);
+  transition: gap 160ms ease;
+}
+
+/* High-density / zoomed-out compact card mode keeps garment & Look photos clean */
+.zoom-density-compact .card-meta-pad {
+  padding: 0.45rem 0.5rem !important;
+  gap: 0.25rem !important;
+}
+.zoom-density-compact .card-secondary-row,
+.zoom-density-compact .card-hover-actions {
+  display: none !important;
+}
+.zoom-density-compact .card-title {
+  font-size: 0.72rem !important;
+  line-height: 1.25 !important;
+}
+.zoom-density-compact .card-badge-compact {
+  padding: 0.1rem 0.38rem !important;
+  font-size: 0.65rem !important;
+}
+.zoom-density-compact .card-img-frame {
+  padding: 0.35rem !important;
+}
+
+/* Zoom stepper pill */
+.zoom-stepper {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border);
+  background-color: var(--content, var(--background));
+  padding: 0.125rem;
+  gap: 0.125rem;
+}
+.zoom-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 26px;
+  border-radius: 0.45rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--foreground);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+.zoom-stepper-btn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+.zoom-stepper-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Foldable unfolded inner screen (600px–1180px): comfortable dual-pane & wider drawers */
+@media (min-width: 600px) and (max-width: 1180px) {
+  .drawer-scroll {
+    max-width: min(540px, 84vw) !important;
+  }
+  .modal-scroll {
+    max-width: min(680px, 92vw) !important;
+  }
+  .foldable-split-2 {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 1rem;
+  }
+  .foldable-left-5 {
+    grid-column: span 5 / span 5;
+  }
+  .foldable-right-7 {
+    grid-column: span 7 / span 7;
+  }
+  .foldable-left-6 {
+    grid-column: span 6 / span 6;
+  }
+  .foldable-right-6 {
+    grid-column: span 6 / span 6;
+  }
+}
+
+.lightbox-stage {
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.lightbox-img {
+  transition: transform 160ms ease;
+  transform-origin: center center;
+}
   </style>
 </head>
 <body class="bg-[var(--background)] text-[var(--foreground)] text-sm">
@@ -4960,7 +5066,110 @@ function extractGeminiGeneratedImage(json) {
   return '';
 }
 
-async function generateOutfitLookImage(outfit, items, apiConfig) {
+const LOOK_STYLE_PRESETS = [
+  {
+    id: 'minimal_urban',
+    label: '极简都市男装',
+    prompt: 'Minimalist contemporary urban menswear editorial lookbook aesthetic, understated COS / Theory / Margaret Howell styling, crisp fabric texture and refined silhouette.',
+  },
+  {
+    id: 'korean_relaxed',
+    label: '韩系松弛街拍',
+    prompt: 'Modern Seoul clean-fit relaxed menswear street-style aesthetic, effortless layering, natural drape, soft editorial daylight.',
+  },
+  {
+    id: 'old_money',
+    label: '老钱静奢画报',
+    prompt: 'Quiet luxury old-money menswear lookbook aesthetic, Loro Piana / Brunello Cucinelli refined tailoring and rich natural textile texture.',
+  },
+  {
+    id: 'cityboy',
+    label: '日系 Cityboy',
+    prompt: 'Tokyo Popeye / Beams inspired Cityboy menswear lookbook aesthetic, relaxed balanced proportions, casual refined urban vibe.',
+  },
+  {
+    id: 'smart_business',
+    label: '都市商务质感',
+    prompt: 'Sharp modern executive smart-casual menswear editorial, crisp structured silhouette, confident understated metropolitan polish.',
+  },
+];
+
+const LOOK_SCENE_PRESETS = [
+  {
+    id: 'studio_grey',
+    label: '极简浅灰棚拍',
+    prompt: 'Clean minimalist soft light-grey architectural studio wall and subtle matte concrete floor, soft diffused natural daylight.',
+  },
+  {
+    id: 'urban_street',
+    label: '城市建筑街拍',
+    prompt: 'Minimalist modern urban street background with clean architectural concrete and stone facade, soft overcast daylight, shallow depth of field.',
+  },
+  {
+    id: 'warm_interior',
+    label: '自然光室内',
+    prompt: 'Minimalist warm sunlit contemporary interior with off-white plaster wall, pale oak floor, and soft natural window light.',
+  },
+  {
+    id: 'mirror_ootd',
+    label: '极简试衣镜',
+    prompt: 'Clean full-length minimalist boutique dressing mirror OOTD composition, uncluttered neutral interior, crisp natural lighting.',
+  },
+];
+
+const LOOK_FRAMING_PRESETS = [
+  {
+    id: 'full_no_face',
+    label: '全身无脸',
+    prompt: 'Full-body standing portrait cropped cleanly below the chin/neck so focus stays entirely on garment drape, proportions, and footwear, full outfit from collar to shoes visible.',
+  },
+  {
+    id: 'full_editorial',
+    label: '全身杂志画报',
+    prompt: 'Full-body standing fashion editorial portrait of a modern Asian male model in a relaxed natural pose, full outfit from head/shoulders to shoes cleanly visible.',
+  },
+  {
+    id: 'three_quarter',
+    label: '七分身质感',
+    prompt: 'Three-quarter length menswear lookbook framing from collar to mid-calf, highlighting layering, fabric grain, drape, and waist proportions.',
+  },
+];
+
+const DEFAULT_LOOK_OPTIONS = {
+  stylePreset: 'minimal_urban',
+  scenePreset: 'studio_grey',
+  framingPreset: 'full_no_face',
+  customPrompt: '',
+};
+
+function buildLookGenerationPrompt(outfit, items, lookOptions = {}) {
+  const opts = { ...DEFAULT_LOOK_OPTIONS, ...(lookOptions || {}) };
+  const styleObj = LOOK_STYLE_PRESETS.find(p => p.id === opts.stylePreset) || LOOK_STYLE_PRESETS[0];
+  const sceneObj = LOOK_SCENE_PRESETS.find(p => p.id === opts.scenePreset) || LOOK_SCENE_PRESETS[0];
+  const framingObj = LOOK_FRAMING_PRESETS.find(p => p.id === opts.framingPreset) || LOOK_FRAMING_PRESETS[0];
+  const extra = String(opts.customPrompt || '').trim();
+
+  const list = (items || []).filter(Boolean);
+  const itemDescriptions = list.map((it, idx) => {
+    const color = it.color?.name ? `${it.color.name}` : '';
+    const fabric = it.fabric ? `，${it.fabric}` : '';
+    const sil = it.silhouette === 'oversized' ? '宽松版型' : (it.silhouette === 'slim' ? '修身版型' : '合身直筒版型');
+    return `${idx + 1}. [${it.category}] ${it.name}（${color}${fabric}，${sil}）`;
+  }).join('\n');
+
+  return [
+    `High-resolution commercial menswear editorial lookbook photograph (vertical 3:4 framing).`,
+    `Framing: ${framingObj.prompt}`,
+    `A slender modern Asian male model wearing this exact complete outfit together (faithfully matching the colors, fabrics, cuts, and details of all attached garment reference images):`,
+    itemDescriptions,
+    `Style & mood: ${styleObj.prompt} Outfit context: ${outfit?.style || '极简通勤'}, ${outfit?.occasion || '日常通勤'}.`,
+    `Setting & lighting: ${sceneObj.prompt}`,
+    extra ? `Additional styling direction: ${extra}` : '',
+    `Strict quality rules: realistic fabric folds and stitching, natural lighting, no text, no watermarks, no overlaid logos.`,
+  ].filter(Boolean).join('\n');
+}
+
+async function generateOutfitLookImage(outfit, items, apiConfig, lookOptions = {}) {
   if (!apiConfig || !apiConfig.apiKey || !apiConfig.enabled) {
     throw new Error('请先在设置中配置并启用 Google Gemini API Key，即可一键 AI 生成搭配 Look 效果图');
   }
@@ -4969,18 +5178,7 @@ async function generateOutfitLookImage(outfit, items, apiConfig) {
     throw new Error('该搭配暂无关联单品，请先添加至少 1 件单品');
   }
 
-  const itemDescriptions = list.map((it, idx) => {
-    const color = it.color?.name ? `${it.color.name}` : '';
-    const fabric = it.fabric ? `，${it.fabric}` : '';
-    const sil = it.silhouette === 'oversized' ? '宽松版型' : (it.silhouette === 'slim' ? '修身版型' : '合身直筒版型');
-    return `${idx + 1}. [${it.category}] ${it.name}（${color}${fabric}，${sil}）`;
-  }).join('\n');
-
-  const prompt = `Minimalist contemporary urban menswear editorial lookbook photograph (full-body standing portrait, cropped cleanly below the chin/neck so focus stays on garment drape, proportions, and texture).
-A slender modern Asian male model wearing this exact complete outfit together (faithfully matching the colors, fabrics, cuts, and details of all attached garment reference images):
-${itemDescriptions}
-Style & mood: ${outfit?.style || '极简通勤'}, ${outfit?.occasion || '日常通勤'}, understated COS / Theory / Margaret Howell menswear lookbook aesthetic.
-Setting: Clean minimalist soft light-grey architectural studio wall and subtle matte concrete floor, natural soft daylight, crisp fabric texture, high-resolution commercial fashion photography, vertical 3:4 framing, full outfit from collar to shoes visible, no text, no logos, no watermarks.`;
+  const prompt = buildLookGenerationPrompt(outfit, list, lookOptions);
 
   const provider = apiConfig.provider || 'gemini';
   const apiKey = apiConfig.apiKey.trim();
@@ -6710,6 +6908,106 @@ const ICONS = {
   sync: `<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`,
 };
 
+function detectViewportBucket() {
+  if (typeof window === 'undefined') return 'desktop';
+  const w = window.innerWidth || 1200;
+  if (w < 600) return 'folded';
+  if (w < 1100) return 'unfolded';
+  return 'desktop';
+}
+
+const GRID_ZOOM_LIMITS = {
+  items: {
+    folded: { min: 1, max: 4, def: 2 },
+    unfolded: { min: 2, max: 6, def: 3 },
+    desktop: { min: 2, max: 7, def: 4 },
+  },
+  outfits: {
+    folded: { min: 1, max: 3, def: 1 },
+    unfolded: { min: 1, max: 4, def: 2 },
+    desktop: { min: 2, max: 5, def: 3 },
+  },
+};
+
+function loadSavedGridZoom() {
+  const defaults = {
+    items: { folded: 2, unfolded: 3, desktop: 4 },
+    outfits: { folded: 1, unfolded: 2, desktop: 3 },
+  };
+  try {
+    const raw = localStorage.getItem('atelier_grid_zoom_v1');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      for (const target of ['items', 'outfits']) {
+        for (const bucket of ['folded', 'unfolded', 'desktop']) {
+          const v = Number(parsed?.[target]?.[bucket]);
+          const lim = GRID_ZOOM_LIMITS[target][bucket];
+          if (Number.isFinite(v)) {
+            defaults[target][bucket] = Math.max(lim.min, Math.min(lim.max, Math.round(v)));
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return defaults;
+}
+
+function getGridColumns(target) {
+  const bucket = appState.viewportBucket || detectViewportBucket();
+  const lim = GRID_ZOOM_LIMITS[target]?.[bucket] || { min: 1, max: 4, def: 2 };
+  const val = Number(appState.gridZoom?.[target]?.[bucket]);
+  return Number.isFinite(val) ? Math.max(lim.min, Math.min(lim.max, val)) : lim.def;
+}
+
+function isCompactGridDensity(target, cols) {
+  const bucket = appState.viewportBucket || detectViewportBucket();
+  if (target === 'items') {
+    if (bucket === 'folded') return cols >= 3;
+    if (bucket === 'unfolded') return cols >= 5;
+    return cols >= 6;
+  }
+  if (bucket === 'folded') return cols >= 2;
+  if (bucket === 'unfolded') return cols >= 4;
+  return cols >= 5;
+}
+
+function setGridColumns(target, nextCols, silent = false) {
+  const bucket = appState.viewportBucket || detectViewportBucket();
+  const lim = GRID_ZOOM_LIMITS[target]?.[bucket];
+  if (!lim) return false;
+  const clamped = Math.max(lim.min, Math.min(lim.max, Math.round(nextCols)));
+  const prev = getGridColumns(target);
+  if (clamped === prev) return false;
+  appState.gridZoom[target][bucket] = clamped;
+  try {
+    localStorage.setItem('atelier_grid_zoom_v1', JSON.stringify(appState.gridZoom));
+  } catch {
+    // ignore
+  }
+  if (!silent) {
+    const label = target === 'items' ? '单品库' : '搭配库';
+    showToast(`${label}已缩放为 ${clamped} 列视图`);
+  }
+  return true;
+}
+
+function renderZoomStepper(target) {
+  const bucket = appState.viewportBucket || detectViewportBucket();
+  const lim = GRID_ZOOM_LIMITS[target]?.[bucket] || { min: 1, max: 4, def: 2 };
+  const cols = getGridColumns(target);
+  const canLarger = cols > lim.min; // '+' makes cards larger (fewer cols)
+  const canSmaller = cols < lim.max; // '-' makes cards smaller (more cols)
+  return `
+    <div class="zoom-stepper" title="调整卡片缩放大小（折叠屏 / 手机支持双指捏合缩放）">
+      <button type="button" class="zoom-stepper-btn" data-action="grid-zoom" data-target="${target}" data-dir="out" ${canSmaller ? '' : 'disabled'} aria-label="缩小卡片（增加列数）">−</button>
+      <span class="px-1.5 text-[11px] font-medium text-[var(--muted-foreground)] tabular-nums select-none">${cols}列</span>
+      <button type="button" class="zoom-stepper-btn" data-action="grid-zoom" data-target="${target}" data-dir="in" ${canLarger ? '' : 'disabled'} aria-label="放大卡片（减少列数）">+</button>
+    </div>
+  `;
+}
+
 const appState = {
   items: [],
   outfits: [],
@@ -6717,6 +7015,8 @@ const appState = {
   starterPurgedV1: false,
   updatedAt: '',
   themeMode: 'auto',
+  viewportBucket: detectViewportBucket(),
+  gridZoom: loadSavedGridZoom(),
   apiConfig: { ...DEFAULT_AI_CONFIG },
   syncConfig: { ...DEFAULT_SYNC_CONFIG },
   syncState: { status: 'idle', message: '仅本地', detail: '' },
@@ -6751,6 +7051,8 @@ const appState = {
     imageDataUrl: '',
     aiGeneratedLook: false,
     lookBusy: false,
+    lookOpts: { ...DEFAULT_LOOK_OPTIONS },
+    autoGenerateOnSave: false,
     pickerCategory: '全部',
     pickerSeason: '四季',
   },
@@ -6765,7 +7067,12 @@ const appState = {
       mustIncludeItemId: '',
       prioritizeUnderworn: false,
     },
+    lookOpts: { ...DEFAULT_LOOK_OPTIONS },
     recResults: [],
+    batchLookBusy: false,
+    batchLookDone: 0,
+    batchLookTotal: 0,
+    generatingRecIdx: {},
     chatHistory: [
       {
         role: 'assistant',
@@ -6799,7 +7106,7 @@ const appState = {
   outfitViewMode: {}, // outfitId -> 'look' | 'collage'
   generatingLookIds: {}, // outfitId -> true while AI Look is generating
   pendingLookUploadTarget: null, // { type: 'outfit', id } | { type: 'studio' }
-  lightbox: null, // { src, title }
+  lightbox: null, // { src, title, zoom }
 
   uploadModal: {
     open: false,
@@ -7244,13 +7551,19 @@ function saveRecommendedOutfitToLibrary(rec) {
     rating: rec.score?.total >= 88 ? 5 : 4,
     wearCount: 0,
     lastWorn: '',
+    imageDataUrl: rec.imageDataUrl || '',
+    aiGeneratedLook: Boolean(rec.imageDataUrl && rec.aiGeneratedLook !== false),
     notes: rec.score?.feedback || '由素衣 AI 造型师根据色彩与温控规则生成。',
     createdAt: now,
     updatedAt: now,
   };
   appState.outfits.unshift(newOutfit);
   persistState();
-  showToast(`已将「${newOutfit.name}」存入搭配库`);
+  showToast(
+    newOutfit.imageDataUrl
+      ? `已将「${newOutfit.name}」（含 Look 效果图）存入搭配库`
+      : `已将「${newOutfit.name}」存入搭配库`
+  );
   render();
 }
 
@@ -7262,8 +7575,8 @@ function loadOutfitIntoStudio(outfitOrRec, asEdit = false) {
   appState.studio.style = outfitOrRec.style || '极简通勤';
   appState.studio.seasons = outfitOrRec.seasons?.length ? [...outfitOrRec.seasons] : ['春', '秋'];
   appState.studio.notes = outfitOrRec.notes || outfitOrRec.score?.feedback || '';
-  appState.studio.imageDataUrl = asEdit ? (outfitOrRec.imageDataUrl || '') : '';
-  appState.studio.aiGeneratedLook = asEdit ? Boolean(outfitOrRec.aiGeneratedLook) : false;
+  appState.studio.imageDataUrl = outfitOrRec.imageDataUrl || '';
+  appState.studio.aiGeneratedLook = Boolean(outfitOrRec.imageDataUrl && outfitOrRec.aiGeneratedLook);
   appState.studio.lookBusy = false;
   if (outfitOrRec.tempRange && outfitOrRec.tempRange.length === 2) {
     appState.studio.temperature = Math.round((outfitOrRec.tempRange[0] + outfitOrRec.tempRange[1]) / 2);
@@ -7304,7 +7617,7 @@ async function handleUploadOutfitLookPhoto(file) {
   }
 }
 
-async function handleGenerateOutfitLook(outfitId) {
+async function handleGenerateOutfitLook(outfitId, customLookOpts = null) {
   const outfit = appState.outfits.find(o => o.id === outfitId);
   if (!outfit || appState.generatingLookIds[outfitId]) return;
   const items = getOutfitItems(outfit);
@@ -7318,9 +7631,11 @@ async function handleGenerateOutfitLook(outfitId) {
   }
   appState.generatingLookIds[outfitId] = true;
   render();
-  showToast('正在调用 AI 生成极简都市男装 Lookbook 效果图…');
+  const lookOpts = customLookOpts || appState.studio.lookOpts || DEFAULT_LOOK_OPTIONS;
+  const styleLabel = LOOK_STYLE_PRESETS.find(p => p.id === lookOpts.stylePreset)?.label || '极简都市男装';
+  showToast(`正在调用 AI 生成「${styleLabel}」Lookbook 效果图…`);
   try {
-    const res = await generateOutfitLookImage(outfit, items, appState.apiConfig);
+    const res = await generateOutfitLookImage(outfit, items, appState.apiConfig, lookOpts);
     outfit.imageDataUrl = res.dataUrl;
     outfit.imageDirty = true;
     outfit.aiGeneratedLook = true;
@@ -7347,14 +7662,17 @@ async function handleGenerateStudioLook() {
     showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
     return;
   }
+  const lookOpts = { ...DEFAULT_LOOK_OPTIONS, ...(appState.studio.lookOpts || {}) };
+  const styleLabel = LOOK_STYLE_PRESETS.find(p => p.id === lookOpts.stylePreset)?.label || '极简都市男装';
   appState.studio.lookBusy = true;
   render();
-  showToast('正在调用 AI 生成极简都市男装 Lookbook 效果图…');
+  showToast(`正在按「${styleLabel}」风格生成搭配台 Look 效果图…`);
   try {
     const res = await generateOutfitLookImage(
       { name: appState.studio.name, style: appState.studio.style, occasion: appState.studio.occasion },
       items,
-      appState.apiConfig
+      appState.apiConfig,
+      lookOpts
     );
     appState.studio.imageDataUrl = res.dataUrl;
     appState.studio.aiGeneratedLook = true;
@@ -7363,6 +7681,93 @@ async function handleGenerateStudioLook() {
     showToast(err?.message || 'AI 生成 Look 效果图失败', 'error');
   } finally {
     appState.studio.lookBusy = false;
+    render();
+  }
+}
+
+async function handleGenerateAiRecLook(idx) {
+  const rec = appState.ai.recResults[idx];
+  if (!rec || appState.ai.generatingRecIdx[idx]) return;
+  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
+    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+    return;
+  }
+  appState.ai.generatingRecIdx[idx] = true;
+  rec.lookError = '';
+  render();
+  try {
+    const res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, appState.ai.lookOpts);
+    rec.imageDataUrl = res.dataUrl;
+    rec.aiGeneratedLook = true;
+    rec.lookModel = res.model;
+    showToast(`已生成方案 ${idx + 1}「${rec.name}」的 Look 效果图`);
+  } catch (err) {
+    rec.lookError = err?.message || '生成失败';
+    showToast(`方案 ${idx + 1} Look 生成失败：${rec.lookError}`, 'error');
+  } finally {
+    delete appState.ai.generatingRecIdx[idx];
+    render();
+  }
+}
+
+async function handleGenerateThreeAiLooks() {
+  if (appState.ai.batchLookBusy) return;
+  if (!appState.apiConfig?.enabled || !appState.apiConfig?.apiKey) {
+    showToast('请先在设置中配置并启用 Google Gemini API Key', 'warning');
+    return;
+  }
+  // Ensure up to 3 recommended outfits exist for current conditions
+  if (!appState.ai.recResults.length) {
+    appState.ai.recResults = generateSmartOutfits(appState.items, { ...appState.ai.recOpts, limit: 3 });
+  }
+  const targets = appState.ai.recResults.slice(0, 3);
+  if (!targets.length) {
+    showToast('当前条件暂未匹配到完整穿搭方案，请放宽条件后重试', 'warning');
+    return;
+  }
+
+  appState.ai.batchLookBusy = true;
+  appState.ai.batchLookDone = 0;
+  appState.ai.batchLookTotal = targets.length;
+  targets.forEach((rec, i) => {
+    appState.ai.generatingRecIdx[i] = true;
+    rec.lookError = '';
+  });
+  render();
+  showToast(`正在并行 AI 生成 ${targets.length} 套 Look 效果图…`);
+
+  let okCount = 0;
+  let lastErr = '';
+  const lookOpts = { ...DEFAULT_LOOK_OPTIONS, ...(appState.ai.lookOpts || {}) };
+
+  try {
+    await Promise.allSettled(
+      targets.map(async (rec, i) => {
+        try {
+          const res = await generateOutfitLookImage(rec, rec.items, appState.apiConfig, lookOpts);
+          rec.imageDataUrl = res.dataUrl;
+          rec.aiGeneratedLook = true;
+          rec.lookModel = res.model;
+          okCount++;
+        } catch (err) {
+          rec.lookError = err?.message || '生成失败';
+          lastErr = rec.lookError;
+        } finally {
+          delete appState.ai.generatingRecIdx[i];
+          appState.ai.batchLookDone++;
+          render();
+        }
+      })
+    );
+    if (okCount === targets.length) {
+      showToast(`已快速生成全部 ${okCount} 套 AI Look 效果图！点击「存入搭配库」即可带图入库`);
+    } else if (okCount > 0) {
+      showToast(`已完成 ${okCount}/${targets.length} 套 Look（部分失败：${lastErr}）`, 'warning');
+    } else {
+      showToast(lastErr || '3 套 Look 生成失败，请检查 Gemini API Key 或网络', 'error');
+    }
+  } finally {
+    appState.ai.batchLookBusy = false;
     render();
   }
 }
@@ -7857,31 +8262,31 @@ function renderItemCard(item) {
 
   return `
     <article class="garment-card rounded-xl overflow-hidden flex flex-col cursor-pointer group" data-action="open-item" data-id="${uiEsc(item.id)}">
-      <div class="relative aspect-[4/5] studio-frame flex items-center justify-center p-3 pb-9 sm:pb-3 overflow-hidden">
+      <div class="card-img-frame relative aspect-[4/5] studio-frame flex items-center justify-center p-2.5 sm:p-3 overflow-hidden">
         <img src="${uiEsc(imgSrc)}" alt="${uiEsc(item.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.03]" loading="lazy" />
-        <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-          <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] backdrop-blur-sm">
+        <div class="absolute top-2 left-2 flex items-center gap-1">
+          <span class="card-badge-compact inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] backdrop-blur-sm">
             ${uiEsc(item.category)}
           </span>
         </div>
-        <div class="absolute top-2.5 right-2.5">
-          <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border ${linkedCount > 0 ? 'pill-surface text-[var(--foreground)] border-[var(--border)]' : 'badge-soft-warning'} backdrop-blur-sm">
+        <div class="absolute top-2 right-2">
+          <span class="card-badge-compact inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border ${linkedCount > 0 ? 'pill-surface text-[var(--foreground)] border-[var(--border)]' : 'badge-soft-warning'} backdrop-blur-sm">
             ${ICONS.link}
             <span>${linkedCount > 0 ? `${linkedCount} 套` : '待搭'}</span>
           </span>
         </div>
-        <div class="absolute inset-x-2.5 bottom-2.5 flex items-center justify-between gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
-          <button type="button" class="px-2.5 py-1 rounded-lg text-xs font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-action="ai-from-item" data-id="${uiEsc(item.id)}">
+        <div class="card-hover-actions absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+          <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]" data-action="ai-from-item" data-id="${uiEsc(item.id)}">
             AI 找搭子
           </button>
-          <button type="button" class="px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)]" data-action="wear-item" data-id="${uiEsc(item.id)}">
+          <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium bg-[var(--primary)] text-[var(--primary-foreground)]" data-action="wear-item" data-id="${uiEsc(item.id)}">
             +1 穿
           </button>
         </div>
       </div>
-      <div class="p-3 flex flex-col gap-1.5 flex-1">
-        <div class="flex items-start justify-between gap-2">
-          <h3 class="text-xs sm:text-sm font-semibold text-[var(--foreground)] leading-snug truncate">${uiEsc(item.name)}</h3>
+      <div class="card-meta-pad p-2.5 sm:p-3 flex flex-col gap-1.5 flex-1">
+        <div class="flex items-start justify-between gap-1.5">
+          <h3 class="card-title text-xs sm:text-sm font-semibold text-[var(--foreground)] leading-snug truncate">${uiEsc(item.name)}</h3>
         </div>
         <div class="flex items-center justify-between gap-1.5 text-xs text-[var(--muted-foreground)]">
           <span class="inline-flex items-center gap-1 min-w-0">
@@ -7890,7 +8295,7 @@ function renderItemCard(item) {
           </span>
           <span class="shrink-0 tabular-nums whitespace-nowrap">${item.wearCount || 0}次${cpw ? `·¥${cpw}` : ''}</span>
         </div>
-        <div class="flex flex-wrap items-center gap-1 pt-0.5">
+        <div class="card-secondary-row flex flex-wrap items-center gap-1 pt-0.5">
           ${(item.seasons || []).map(s => `<span class="px-1.5 py-0.5 rounded text-xs bg-[var(--content,var(--background))] border border-[var(--border)] text-[var(--muted-foreground)]">${uiEsc(s)}</span>`).join('')}
           <span class="ml-auto text-xs text-[var(--muted-foreground)]">${uiEsc(item.style || '')}</span>
         </div>
@@ -7930,6 +8335,9 @@ function renderItemsGridContent() {
     `;
   }
 
+  const cols = getGridColumns('items');
+  const compact = isCompactGridDensity('items', cols);
+  const gapRem = compact ? '0.5rem' : (cols <= 2 ? '0.9rem' : '0.75rem');
   const groups = groupItemsList(filtered, appState.itemFilters.groupBy);
   return groups.map(g => `
     <section class="space-y-3">
@@ -7941,7 +8349,7 @@ function renderItemsGridContent() {
           </div>
         </div>
       ` : ''}
-      <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-4">
+      <div class="zoomable-grid ${compact ? 'zoom-density-compact' : ''}" style="--grid-cols:${cols};--grid-gap:${gapRem};">
         ${g.items.map(renderItemCard).join('')}
       </div>
     </section>
@@ -7958,15 +8366,16 @@ function renderItemsView() {
       <!-- Filter & Grouping Bar -->
       <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3 sm:p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 max-w-full">
+          <div class="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 max-w-full">
             ${['全部', ...CATEGORIES].map(cat => `
               <button type="button" class="chip-btn ${f.category === cat ? 'is-active' : ''}" data-action="item-cat" data-val="${uiEsc(cat)}">${uiEsc(cat)}</button>
             `).join('')}
           </div>
-          <div class="flex items-center gap-2 shrink-0">
-            <span class="text-xs text-[var(--muted-foreground)] tabular-nums">共 ${totalCount} 件${unlinkedCount ? ` · ${unlinkedCount} 件待搭` : ''}</span>
-            <button type="button" id="btn-mobile-filters" class="sm:hidden btn-secondary py-1.5 px-2.5" data-action="toggle-mobile-filters">
-              ${ICONS.filter}<span>筛选与分组</span>
+          <div class="flex items-center gap-2 shrink-0 ml-auto">
+            <span class="text-xs text-[var(--muted-foreground)] tabular-nums hidden xs:inline sm:inline">共 ${totalCount} 件${unlinkedCount ? ` · ${unlinkedCount} 待搭` : ''}</span>
+            ${renderZoomStepper('items')}
+            <button type="button" id="btn-mobile-filters" class="sm:hidden btn-secondary !py-1.5 !px-2.5" data-action="toggle-mobile-filters">
+              ${ICONS.filter}<span>筛选</span>
             </button>
           </div>
         </div>
@@ -8006,7 +8415,7 @@ function renderItemsView() {
         </div>
       </div>
 
-      <div id="items-grid-region" class="space-y-6">
+      <div id="items-grid-region" data-pinch-grid="items" class="space-y-6">
         ${renderItemsGridContent()}
       </div>
     </div>
@@ -8049,54 +8458,54 @@ function renderOutfitCard(outfit) {
         ${showLook ? `
           <img src="${uiEsc(outfit.imageDataUrl)}" alt="${uiEsc(outfit.name)}" class="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]" loading="lazy" />
         ` : renderOutfitCollage(items)}
-        <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-          <span class="px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--foreground)] tabular-nums backdrop-blur-sm">
+        <div class="absolute top-2 left-2 flex items-center gap-1">
+          <span class="card-badge-compact px-2 py-0.5 rounded-full text-xs font-semibold pill-surface border border-[var(--border)] text-[var(--foreground)] tabular-nums backdrop-blur-sm">
             AI ${evalRes.total}分
           </span>
           ${hasLook ? `
-            <span class="px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)] backdrop-blur-sm">
+            <span class="card-badge-compact px-2 py-0.5 rounded-full text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)] backdrop-blur-sm">
               ${outfit.aiGeneratedLook ? 'AI Look' : 'Look 实拍'}
             </span>
           ` : ''}
         </div>
-        <div class="absolute top-2.5 right-2.5">
-          <span class="px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)] backdrop-blur-sm">
+        <div class="card-secondary-row absolute top-2 right-2">
+          <span class="card-badge-compact px-2 py-0.5 rounded-full text-xs pill-surface border border-[var(--border)] text-[var(--muted-foreground)] backdrop-blur-sm">
             ${uiEsc(outfit.occasion || '通勤')}
           </span>
         </div>
-        <div class="absolute inset-x-2.5 bottom-2.5 flex items-center justify-between gap-1.5">
+        <div class="card-hover-actions absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5">
           ${hasLook ? `
-            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="查看超清大图">
+            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="open-lightbox" data-outfit-id="${uiEsc(outfit.id)}" title="查看超清大图">
               高清大图
             </button>
-            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="toggle-outfit-view" data-id="${uiEsc(outfit.id)}">
+            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="toggle-outfit-view" data-id="${uiEsc(outfit.id)}">
               ${showLook ? '单品拼图' : '看 Look 图'}
             </button>
           ` : `
-            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm inline-flex items-center gap-1" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
+            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm inline-flex items-center gap-1" data-action="generate-outfit-look" data-id="${uiEsc(outfit.id)}" ${isGenerating ? 'disabled' : ''}>
               ${ICONS.sparkles}
               <span>${isGenerating ? 'AI 生成中…' : 'AI 生成 Look'}</span>
             </button>
-            <button type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
+            <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium pill-surface border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] backdrop-blur-sm" data-action="trigger-outfit-photo" data-id="${uiEsc(outfit.id)}">
               上传 Look
             </button>
           `}
         </div>
       </div>
 
-      <div class="p-3.5 flex flex-col gap-2.5 flex-1">
+      <div class="card-meta-pad p-3 sm:p-3.5 flex flex-col gap-2 flex-1">
         <div class="flex items-start justify-between gap-2 cursor-pointer" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">
-          <div>
-            <h3 class="text-sm font-semibold text-[var(--foreground)] leading-snug">${uiEsc(outfit.name)}</h3>
-            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          <div class="min-w-0">
+            <h3 class="card-title text-sm font-semibold text-[var(--foreground)] leading-snug truncate">${uiEsc(outfit.name)}</h3>
+            <p class="text-[11px] sm:text-xs text-[var(--muted-foreground)] mt-0.5 truncate">
               ${(outfit.seasons || []).join('·')} · ${outfit.tempRange ? `${outfit.tempRange[0]}~${outfit.tempRange[1]}°C` : '四季'} · ${uiEsc(outfit.style || '')}
             </p>
           </div>
-          <span class="text-xs text-[var(--muted-foreground)] shrink-0 tabular-nums">穿 ${outfit.wearCount || 0} 次</span>
+          <span class="card-secondary-row text-xs text-[var(--muted-foreground)] shrink-0 tabular-nums">穿 ${outfit.wearCount || 0} 次</span>
         </div>
 
         <!-- Clickable linked item chips (Bidirectional Link!) -->
-        <div class="flex flex-wrap gap-1.5">
+        <div class="card-secondary-row flex flex-wrap gap-1.5">
           ${items.map(it => `
             <button type="button" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs bg-[var(--content,var(--background))] border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] transition-colors max-w-[145px]" data-action="open-item" data-id="${uiEsc(it.id)}" title="点击查看单品详情">
               <span class="w-2 h-2 rounded-full shrink-0" style="background:${uiEsc(it.color?.hex || '#888')}"></span>
@@ -8105,7 +8514,7 @@ function renderOutfitCard(outfit) {
           `).join('')}
         </div>
 
-        <div class="mt-auto pt-2 border-t border-[var(--border)] flex items-center justify-between gap-2">
+        <div class="card-secondary-row mt-auto pt-2 border-t border-[var(--border)] flex items-center justify-between gap-2">
           <button type="button" class="btn-secondary !py-1.5 !px-2.5" data-action="open-outfit" data-id="${uiEsc(outfit.id)}">查看细节</button>
           <button type="button" class="btn-primary !py-1.5 !px-3" data-action="wear-outfit" data-id="${uiEsc(outfit.id)}">今日穿这套 (+1)</button>
         </div>
@@ -8142,6 +8551,9 @@ function renderOutfitsGridContent() {
     `;
   }
 
+  const cols = getGridColumns('outfits');
+  const compact = isCompactGridDensity('outfits', cols);
+  const gapRem = compact ? '0.55rem' : (cols <= 2 ? '0.95rem' : '0.85rem');
   const groups = groupOutfitsList(filtered, appState.outfitFilters.groupBy);
   return groups.map(g => `
     <section class="space-y-3">
@@ -8151,7 +8563,7 @@ function renderOutfitsGridContent() {
           <span class="px-2 py-0.5 rounded-full text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)] tabular-nums">${g.outfits.length} 套</span>
         </div>
       ` : ''}
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div class="zoomable-grid ${compact ? 'zoom-density-compact' : ''}" style="--grid-cols:${cols};--grid-gap:${gapRem};">
         ${g.outfits.map(renderOutfitCard).join('')}
       </div>
     </section>
@@ -8164,14 +8576,15 @@ function renderOutfitsView() {
     <div class="space-y-4">
       <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3 sm:p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="text-xs text-[var(--muted-foreground)] mr-1">季节</span>
+          <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full">
+            <span class="text-xs text-[var(--muted-foreground)] mr-1 shrink-0">季节</span>
             ${['四季', ...SEASONS].map(s => `
               <button type="button" class="chip-btn ${f.season === s ? 'is-active' : ''}" data-action="outfit-season" data-val="${uiEsc(s)}">${uiEsc(s)}</button>
             `).join('')}
           </div>
-          <div class="flex items-center gap-2">
-            <span class="text-xs text-[var(--muted-foreground)] tabular-nums">共 ${appState.outfits.length} 套搭配</span>
+          <div class="flex items-center gap-2 ml-auto shrink-0">
+            <span class="text-xs text-[var(--muted-foreground)] tabular-nums hidden sm:inline">共 ${appState.outfits.length} 套</span>
+            ${renderZoomStepper('outfits')}
             <button type="button" class="btn-primary !py-1.5" data-action="new-studio-outfit">${ICONS.plus}<span>新建搭配</span></button>
           </div>
         </div>
@@ -8207,7 +8620,7 @@ function renderOutfitsView() {
         </div>
       </div>
 
-      <div id="outfits-grid-region" class="space-y-6">
+      <div id="outfits-grid-region" data-pinch-grid="outfits" class="space-y-6">
         ${renderOutfitsGridContent()}
       </div>
     </div>
@@ -8238,11 +8651,13 @@ function renderStudioView() {
     ? 'text-[var(--success)]'
     : (evalRes.total >= 70 ? 'text-[var(--primary)]' : 'text-[var(--warning)]');
 
+  const lookOpts = st.lookOpts || DEFAULT_LOOK_OPTIONS;
+
   return `
     <div class="space-y-4">
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 foldable-split-2">
         <!-- Left: Interactive Flat-Lay Canvas -->
-        <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 flex flex-col gap-3">
+        <div class="lg:col-span-7 foldable-left-6 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 flex flex-col gap-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 class="text-sm font-semibold text-[var(--foreground)]">搭配画布 · 平铺预览</h2>
@@ -8282,7 +8697,7 @@ function renderStudioView() {
         </div>
 
         <!-- Right: Live AI Evaluation + Save Form -->
-        <div class="lg:col-span-5 space-y-4">
+        <div class="lg:col-span-5 foldable-right-6 space-y-4">
           <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2">
@@ -8333,7 +8748,7 @@ function renderStudioView() {
             ` : ''}
           </div>
 
-          <!-- Save Outfit Form -->
+          <!-- Save Outfit Form + Look Generation Options -->
           <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
             <div class="flex items-center justify-between">
               <h3 class="text-sm font-semibold text-[var(--foreground)]">${st.editingOutfitId ? '更新搭配档案' : '保存到搭配库'}</h3>
@@ -8352,31 +8767,66 @@ function renderStudioView() {
             </div>
             <input id="studio-outfit-notes" type="text" value="${uiEsc(st.notes)}" placeholder="备注穿搭心得（可选）" class="field-input text-xs" />
 
-            <!-- Studio Look Photo Section -->
-            <div class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2">
+            <!-- Studio Look Photo & Generation Options Section -->
+            <div class="p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2.5">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-medium text-[var(--foreground)]">搭配 Look 效果图（最高 4K 超清）</span>
+                <span class="text-xs font-semibold text-[var(--foreground)]">搭配 Look 效果图 · 生成选项</span>
                 ${st.imageDataUrl ? `<button type="button" class="text-[11px] text-[var(--error)] hover:underline" data-action="clear-studio-photo">清除照片</button>` : ''}
               </div>
+
               ${st.imageDataUrl ? `
-                <div class="relative aspect-[4/5] max-h-48 mx-auto studio-frame rounded-lg overflow-hidden flex items-center justify-center cursor-pointer" data-action="open-lightbox" data-studio-look="1">
+                <div class="relative aspect-[3/4] max-h-56 mx-auto studio-frame rounded-lg overflow-hidden flex items-center justify-center cursor-zoom-in" data-action="open-lightbox" data-studio-look="1" title="点击放大查看超清图">
                   <img src="${uiEsc(st.imageDataUrl)}" alt="搭配 Look 预览" class="w-full h-full object-contain" />
                   <span class="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)]">${st.aiGeneratedLook ? 'AI Look' : '实拍 Look'}</span>
                 </div>
               ` : ''}
-              <div class="grid grid-cols-2 gap-2">
-                <button type="button" class="btn-secondary justify-center !py-1.5 text-xs" data-action="trigger-studio-photo">
+
+              <div class="space-y-2">
+                <div class="space-y-1">
+                  <span class="text-[11px] text-[var(--muted-foreground)]">AI Look 风格</span>
+                  <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                    ${LOOK_STYLE_PRESETS.map(p => `
+                      <button type="button" class="chip-btn !py-1 !px-2.5 !text-[11px] ${lookOpts.stylePreset === p.id ? 'is-active' : ''}" data-action="studio-look-style" data-val="${uiEsc(p.id)}">${uiEsc(p.label)}</button>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-2">
+                  <label class="text-[11px] text-[var(--muted-foreground)] space-y-1">
+                    <span>场景与光线</span>
+                    <select class="field-input !py-1 text-xs" data-action="studio-look-scene">
+                      ${LOOK_SCENE_PRESETS.map(p => `<option value="${uiEsc(p.id)}" ${lookOpts.scenePreset === p.id ? 'selected' : ''}>${uiEsc(p.label)}</option>`).join('')}
+                    </select>
+                  </label>
+                  <label class="text-[11px] text-[var(--muted-foreground)] space-y-1">
+                    <span>构图景别</span>
+                    <select class="field-input !py-1 text-xs" data-action="studio-look-framing">
+                      ${LOOK_FRAMING_PRESETS.map(p => `<option value="${uiEsc(p.id)}" ${lookOpts.framingPreset === p.id ? 'selected' : ''}>${uiEsc(p.label)}</option>`).join('')}
+                    </select>
+                  </label>
+                </div>
+
+                <input id="studio-look-custom" type="text" value="${uiEsc(lookOpts.customPrompt || '')}" placeholder="自定义画面微调（可选，如：背黑色托特包、自然站姿）" class="field-input !py-1.5 text-xs" />
+
+                <label class="flex items-center gap-2 text-[11px] text-[var(--muted-foreground)] cursor-pointer pt-0.5">
+                  <input type="checkbox" ${st.autoGenerateOnSave ? 'checked' : ''} class="accent-[var(--primary)]" data-action="studio-auto-look-save" />
+                  <span>保存搭配时若尚未配图，自动按上述选项 AI 生成 Look</span>
+                </label>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2 pt-0.5">
+                <button type="button" class="btn-secondary justify-center !py-1.5 text-xs touch-target" data-action="trigger-studio-photo">
                   ${ICONS.camera}
                   <span>${st.imageDataUrl ? '更换 Look 图' : '上传 Look 图'}</span>
                 </button>
-                <button type="button" class="btn-secondary justify-center !py-1.5 text-xs" data-action="generate-studio-look" ${st.lookBusy ? 'disabled' : ''}>
+                <button type="button" class="btn-primary justify-center !py-1.5 text-xs touch-target" data-action="generate-studio-look" ${st.lookBusy ? 'disabled' : ''}>
                   ${ICONS.sparkles}
-                  <span>${st.lookBusy ? 'AI 生成中…' : 'AI 生成 Look'}</span>
+                  <span>${st.lookBusy ? 'AI 生成中…' : (st.imageDataUrl ? '重新生成 Look' : 'AI 生成 Look')}</span>
                 </button>
               </div>
             </div>
 
-            <button type="button" class="btn-primary w-full py-2.5" data-action="studio-save">${st.editingOutfitId ? '保存修改到搭配库' : '保存至搭配库并建立关联'}</button>
+            <button type="button" class="btn-primary w-full py-2.5 touch-target" data-action="studio-save">${st.editingOutfitId ? '保存修改到搭配库' : '保存至搭配库并建立关联'}</button>
           </div>
         </div>
       </div>
@@ -8384,7 +8834,7 @@ function renderStudioView() {
       <!-- Picker Pool -->
       <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-1.5 overflow-x-auto max-w-full">
+          <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full">
             <span class="text-xs font-semibold text-[var(--foreground)] mr-1 shrink-0">从单品库挑选：</span>
             ${['全部', ...CATEGORIES].map(cat => `
               <button type="button" class="chip-btn ${st.pickerCategory === cat ? 'is-active' : ''}" data-action="picker-cat" data-val="${uiEsc(cat)}">${uiEsc(cat)}</button>
@@ -8430,12 +8880,14 @@ function renderAiView() {
 
   if (sub === 'recommend') {
     const r = appState.ai.recOpts;
+    const aiLookOpts = appState.ai.lookOpts || DEFAULT_LOOK_OPTIONS;
     if (!appState.ai.recResults.length) {
       appState.ai.recResults = generateSmartOutfits(appState.items, r);
     }
+    const batchBusy = Boolean(appState.ai.batchLookBusy);
     bodyHtml = `
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div class="lg:col-span-4 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3 h-fit">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 foldable-split-2">
+        <div class="lg:col-span-4 foldable-left-5 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3 h-fit">
           <h3 class="text-sm font-semibold text-[var(--foreground)]">设定今日穿着情境</h3>
           <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
             <span>气温：<strong class="text-[var(--foreground)] tabular-nums">${r.temperature}°C</strong></span>
@@ -8466,38 +8918,91 @@ function renderAiView() {
             <input type="checkbox" ${r.prioritizeUnderworn ? 'checked' : ''} class="accent-[var(--primary)]" data-action="ai-rec-underworn" />
             <span>优先激活低频 / 闲置单品</span>
           </label>
-          <button type="button" class="btn-primary w-full py-2.5" data-action="ai-run-recommend">${ICONS.sparkles}<span>生成今日 3 套方案</span></button>
+
+          <!-- AI Look Style Options for 3-Look Generation -->
+          <div class="p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2">
+            <div class="text-[11px] font-semibold text-[var(--foreground)]">AI Look 效果图风格</div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <select class="field-input !py-1 text-xs" data-action="ai-look-style">
+                ${LOOK_STYLE_PRESETS.map(p => `<option value="${uiEsc(p.id)}" ${aiLookOpts.stylePreset === p.id ? 'selected' : ''}>${uiEsc(p.label)}</option>`).join('')}
+              </select>
+              <select class="field-input !py-1 text-xs" data-action="ai-look-scene">
+                ${LOOK_SCENE_PRESETS.map(p => `<option value="${uiEsc(p.id)}" ${aiLookOpts.scenePreset === p.id ? 'selected' : ''}>${uiEsc(p.label)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="space-y-2 pt-1">
+            <button type="button" class="btn-primary w-full py-2.5 touch-target" data-action="ai-generate-three-looks" ${batchBusy ? 'disabled' : ''}>
+              ${ICONS.sparkles}
+              <span>${batchBusy ? `并行生成 3 套 Look (${appState.ai.batchLookDone}/${appState.ai.batchLookTotal})…` : 'AI 快速生成 3 套 Look'}</span>
+            </button>
+            <button type="button" class="btn-secondary w-full py-2 touch-target" data-action="ai-run-recommend" ${batchBusy ? 'disabled' : ''}>
+              <span>换一批 3 套搭配方案</span>
+            </button>
+          </div>
         </div>
 
-        <div class="lg:col-span-8 space-y-3">
+        <div class="lg:col-span-8 foldable-right-7 space-y-3">
           ${appState.ai.recResults.length === 0 ? `
             <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-8 text-center text-xs text-[var(--muted-foreground)]">当前条件暂未匹配到完整组合，可放宽指定单品或温度范围试试。</div>
-          ` : appState.ai.recResults.map((rec, idx) => `
+          ` : appState.ai.recResults.map((rec, idx) => {
+            const isGen = Boolean(appState.ai.generatingRecIdx[idx]);
+            const hasLook = Boolean(rec.imageDataUrl);
+            return `
             <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                  <span class="px-2 py-0.5 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">方案 ${idx + 1}</span>
-                  <h4 class="text-sm font-semibold text-[var(--foreground)]">${uiEsc(rec.name)}</h4>
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="px-2 py-0.5 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] shrink-0">方案 ${idx + 1}</span>
+                  <h4 class="text-sm font-semibold text-[var(--foreground)] truncate">${uiEsc(rec.name)}</h4>
                 </div>
-                <span class="text-xs font-semibold text-[var(--success)] tabular-nums">匹配度 ${rec.score.total} 分 · ${uiEsc(rec.score.verdict)}</span>
+                <span class="text-xs font-semibold text-[var(--success)] tabular-nums shrink-0">匹配度 ${rec.score.total} 分 · ${uiEsc(rec.score.verdict)}</span>
               </div>
-              <div class="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
-                ${rec.items.map(it => `
-                  <div class="rounded-xl p-2 bg-[var(--content,var(--background))] border border-[var(--border)] text-center cursor-pointer hover:border-[var(--primary)]" data-action="open-item" data-id="${uiEsc(it.id)}">
-                    <div class="h-20 flex items-center justify-center"><img src="${uiEsc(getItemVisualSrc(it))}" alt="${uiEsc(it.name)}" class="max-h-full max-w-full object-contain" /></div>
-                    <div class="text-xs font-medium text-[var(--foreground)] truncate mt-1">${uiEsc(it.name)}</div>
+
+              <div class="${hasLook || isGen ? 'grid grid-cols-1 sm:grid-cols-12 gap-3 items-start' : ''}">
+                ${hasLook || isGen ? `
+                  <div class="sm:col-span-4">
+                    <div class="relative aspect-[3/4] studio-frame rounded-xl overflow-hidden flex items-center justify-center ${hasLook ? 'cursor-zoom-in' : ''}" ${hasLook ? `data-action="open-lightbox" data-rec-idx="${idx}" title="点击查看高清 Look 大图"` : ''}>
+                      ${hasLook ? `
+                        <img src="${uiEsc(rec.imageDataUrl)}" alt="${uiEsc(rec.name)} AI Look" class="w-full h-full object-contain" />
+                        <span class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-[10px] font-medium pill-surface border border-[var(--border)] text-[var(--primary)]">AI Look</span>
+                      ` : `
+                        <div class="text-center p-4 space-y-1.5">
+                          <div class="text-xs font-semibold text-[var(--primary)] animate-pulse">AI 正在绘制 Look…</div>
+                          <div class="text-[11px] text-[var(--muted-foreground)]">基于你的 ${rec.items.length} 件真实单品</div>
+                        </div>
+                      `}
+                    </div>
                   </div>
-                `).join('')}
+                ` : ''}
+
+                <div class="${hasLook || isGen ? 'sm:col-span-8' : ''} space-y-2">
+                  <div class="grid grid-cols-3 ${hasLook || isGen ? 'sm:grid-cols-3' : 'sm:grid-cols-5'} gap-2">
+                    ${rec.items.map(it => `
+                      <div class="rounded-xl p-2 bg-[var(--content,var(--background))] border border-[var(--border)] text-center cursor-pointer hover:border-[var(--primary)]" data-action="open-item" data-id="${uiEsc(it.id)}">
+                        <div class="h-20 flex items-center justify-center"><img src="${uiEsc(getItemVisualSrc(it))}" alt="${uiEsc(it.name)}" class="max-h-full max-w-full object-contain" /></div>
+                        <div class="text-xs font-medium text-[var(--foreground)] truncate mt-1">${uiEsc(it.name)}</div>
+                      </div>
+                    `).join('')}
+                  </div>
+                  ${rec.lookError ? `<p class="text-[11px] text-[var(--error)]">Look 生成提示：${uiEsc(rec.lookError)}</p>` : ''}
+                </div>
               </div>
-              <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border)]">
-                <p class="text-xs text-[var(--muted-foreground)] flex-1 min-w-[200px]">${uiEsc(rec.score.feedback)}</p>
-                <div class="flex items-center gap-2 shrink-0">
+
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
+                <p class="text-xs text-[var(--muted-foreground)] flex-1 min-w-[180px]">${uiEsc(rec.score.feedback)}</p>
+                <div class="flex flex-wrap items-center gap-2 shrink-0">
+                  <button type="button" class="btn-secondary !py-1.5" data-action="ai-gen-rec-look" data-idx="${idx}" ${isGen ? 'disabled' : ''}>
+                    ${ICONS.sparkles}
+                    <span>${isGen ? '生成中…' : (hasLook ? '重生成 Look' : '生成这套 Look')}</span>
+                  </button>
                   <button type="button" class="btn-secondary !py-1.5" data-action="ai-to-studio" data-idx="${idx}">工作台微调</button>
-                  <button type="button" class="btn-primary !py-1.5" data-action="ai-save-rec" data-idx="${idx}">存入搭配库</button>
+                  <button type="button" class="btn-primary !py-1.5" data-action="ai-save-rec" data-idx="${idx}">${hasLook ? '带 Look 存入搭配库' : '存入搭配库'}</button>
                 </div>
               </div>
             </div>
-          `).join('')}
+            `;
+          }).join('')}
         </div>
       </div>
     `;
@@ -9708,14 +10213,20 @@ function renderToastOnly() {
 function renderLightbox() {
   const lb = appState.lightbox;
   if (!lb || !lb.src) return '';
+  const zoom = Number(lb.zoom) || 1;
   return `
-    <div class="fixed inset-0 z-[95] bg-black/90 backdrop-blur-sm flex flex-col items-center justify-center p-4 sm:p-8" data-action="close-lightbox">
-      <div class="w-full max-w-5xl flex items-center justify-between gap-3 pb-3 text-white">
-        <div class="text-sm font-medium truncate">${uiEsc(lb.title || '超清预览')}</div>
-        <button type="button" class="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium text-white shrink-0" data-action="close-lightbox">关闭</button>
+    <div class="fixed inset-0 z-[95] bg-black/92 backdrop-blur-sm flex flex-col items-center justify-center p-3 sm:p-6" data-pinch-lightbox="1" data-action="close-lightbox">
+      <div class="w-full max-w-5xl flex items-center justify-between gap-2 pb-2.5 text-white shrink-0" data-action="noop">
+        <div class="text-xs sm:text-sm font-medium truncate">${uiEsc(lb.title || '超清预览')}</div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          ${[1, 1.5, 2.2].map(z => `
+            <button type="button" class="px-2.5 py-1 rounded-lg text-xs font-medium ${Math.abs(zoom - z) < 0.15 ? 'bg-white text-black' : 'bg-white/15 hover:bg-white/25 text-white'}" data-action="lightbox-zoom" data-val="${z}">${z}×</button>
+          `).join('')}
+          <button type="button" class="px-3 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium text-white ml-1" data-action="close-lightbox">关闭</button>
+        </div>
       </div>
-      <div class="flex-1 w-full flex items-center justify-center min-h-0" data-action="close-lightbox">
-        <img src="${uiEsc(lb.src)}" alt="${uiEsc(lb.title || '超清预览')}" class="max-h-[86vh] max-w-[95vw] object-contain rounded-xl shadow-2xl" />
+      <div class="lightbox-stage flex-1 w-full flex items-center justify-center min-h-0" data-action="close-lightbox">
+        <img id="lightbox-main-img" src="${uiEsc(lb.src)}" alt="${uiEsc(lb.title || '超清预览')}" class="lightbox-img max-h-[85vh] max-w-[94vw] object-contain rounded-xl shadow-2xl cursor-zoom-in" style="transform:scale(${zoom});" data-action="lightbox-cycle-zoom" title="点击或双指缩放" />
       </div>
     </div>
   `;
@@ -10165,6 +10676,20 @@ function bindEvents() {
       render();
       return;
     }
+    if (action === 'noop') {
+      e.stopPropagation();
+      return;
+    }
+    if (action === 'grid-zoom') {
+      e.stopPropagation();
+      const target = btn.dataset.target === 'outfits' ? 'outfits' : 'items';
+      const cur = getGridColumns(target);
+      const next = btn.dataset.dir === 'in' ? cur - 1 : cur + 1;
+      if (setGridColumns(target, next, false)) {
+        render();
+      }
+      return;
+    }
     if (action === 'open-lightbox') {
       e.stopPropagation();
       let src = '';
@@ -10181,12 +10706,35 @@ function bindEvents() {
           src = getItemVisualSrc(item);
           title = item.name;
         }
+      } else if (btn.dataset.recIdx !== undefined) {
+        const rec = appState.ai.recResults[Number(btn.dataset.recIdx)];
+        if (rec?.imageDataUrl) {
+          src = rec.imageDataUrl;
+          title = `${rec.name} · AI 推荐 Look`;
+        }
       } else if (btn.dataset.studioLook && appState.studio.imageDataUrl) {
         src = appState.studio.imageDataUrl;
         title = appState.studio.name || '搭配台 Look 预览';
       }
       if (src) {
-        appState.lightbox = { src, title };
+        appState.lightbox = { src, title, zoom: 1 };
+        render();
+      }
+      return;
+    }
+    if (action === 'lightbox-zoom') {
+      e.stopPropagation();
+      if (appState.lightbox) {
+        appState.lightbox.zoom = Math.max(1, Math.min(3, Number(btn.dataset.val) || 1));
+        render();
+      }
+      return;
+    }
+    if (action === 'lightbox-cycle-zoom') {
+      e.stopPropagation();
+      if (appState.lightbox) {
+        const cur = Number(appState.lightbox.zoom) || 1;
+        appState.lightbox.zoom = cur < 1.35 ? 1.5 : (cur < 2.0 ? 2.2 : 1);
         render();
       }
       return;
@@ -10216,6 +10764,11 @@ function bindEvents() {
     }
 
     // Studio actions
+    if (action === 'studio-look-style') {
+      appState.studio.lookOpts = { ...(appState.studio.lookOpts || DEFAULT_LOOK_OPTIONS), stylePreset: btn.dataset.val };
+      render();
+      return;
+    }
     if (action === 'studio-toggle-item') {
       const id = btn.dataset.id;
       const idx = appState.studio.itemIds.indexOf(id);
@@ -10279,6 +10832,8 @@ function bindEvents() {
       const notesVal = (notesInput ? notesInput.value : appState.studio.notes).trim();
       const tempRange = [Math.max(-5, appState.studio.temperature - 4), Math.min(35, appState.studio.temperature + 5)];
       const now = touchNow();
+      const shouldAutoGen = Boolean(appState.studio.autoGenerateOnSave);
+      const savedLookOpts = { ...DEFAULT_LOOK_OPTIONS, ...(appState.studio.lookOpts || {}) };
 
       if (appState.studio.editingOutfitId) {
         const target = appState.outfits.find(o => o.id === appState.studio.editingOutfitId);
@@ -10305,6 +10860,9 @@ function bindEvents() {
           showToast(`已更新搭配「${nameVal}」`);
           appState.activeTab = 'outfits';
           render();
+          if (shouldAutoGen && !target.imageDataUrl && appState.apiConfig?.enabled && appState.apiConfig?.apiKey) {
+            handleGenerateOutfitLook(target.id, savedLookOpts);
+          }
           return;
         }
       }
@@ -10336,6 +10894,9 @@ function bindEvents() {
       showToast(`已保存「${nameVal}」至搭配库`);
       appState.activeTab = 'outfits';
       render();
+      if (shouldAutoGen && !newOutfit.imageDataUrl && appState.apiConfig?.enabled && appState.apiConfig?.apiKey) {
+        handleGenerateOutfitLook(newOutfit.id, savedLookOpts);
+      }
       return;
     }
     if (action === 'picker-cat') {
@@ -10363,6 +10924,14 @@ function bindEvents() {
     if (action === 'ai-run-recommend') {
       appState.ai.recResults = generateSmartOutfits(appState.items, appState.ai.recOpts);
       render();
+      return;
+    }
+    if (action === 'ai-generate-three-looks') {
+      handleGenerateThreeAiLooks();
+      return;
+    }
+    if (action === 'ai-gen-rec-look') {
+      handleGenerateAiRecLook(Number(btn.dataset.idx));
       return;
     }
     if (action === 'ai-save-rec') {
@@ -10714,6 +11283,10 @@ function bindEvents() {
       appState.studio.notes = t.value;
       return;
     }
+    if (t.id === 'studio-look-custom') {
+      appState.studio.lookOpts = { ...(appState.studio.lookOpts || DEFAULT_LOOK_OPTIONS), customPrompt: t.value };
+      return;
+    }
     if (t.id === 'ai-chat-input') {
       appState.ai.chatInput = t.value;
       return;
@@ -10848,6 +11421,16 @@ function bindEvents() {
     } else if (action === 'studio-style') {
       appState.studio.style = t.value;
       render();
+    } else if (action === 'studio-look-scene') {
+      appState.studio.lookOpts = { ...(appState.studio.lookOpts || DEFAULT_LOOK_OPTIONS), scenePreset: t.value };
+    } else if (action === 'studio-look-framing') {
+      appState.studio.lookOpts = { ...(appState.studio.lookOpts || DEFAULT_LOOK_OPTIONS), framingPreset: t.value };
+    } else if (action === 'studio-auto-look-save') {
+      appState.studio.autoGenerateOnSave = Boolean(t.checked);
+    } else if (action === 'ai-look-style') {
+      appState.ai.lookOpts = { ...(appState.ai.lookOpts || DEFAULT_LOOK_OPTIONS), stylePreset: t.value };
+    } else if (action === 'ai-look-scene') {
+      appState.ai.lookOpts = { ...(appState.ai.lookOpts || DEFAULT_LOOK_OPTIONS), scenePreset: t.value };
     } else if (action === 'ai-rec-occasion') {
       appState.ai.recOpts.occasion = t.value;
       render();
@@ -11099,6 +11682,90 @@ function bindEvents() {
   window.addEventListener('themechange', () => {
     render();
   });
+
+  // Foldable screen posture adaptation (folded cover <-> unfolded inner <-> desktop)
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      const nextBucket = detectViewportBucket();
+      if (nextBucket !== appState.viewportBucket) {
+        appState.viewportBucket = nextBucket;
+        render();
+      }
+    }, 150);
+  });
+
+  // Two-finger Pinch-to-Zoom for Items/Outfits gallery grids & HD Lightbox
+  let pinchState = null;
+  const touchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+  root.addEventListener('touchstart', (e) => {
+    if (!e.touches || e.touches.length !== 2) {
+      pinchState = null;
+      return;
+    }
+    const lbEl = e.target.closest('[data-pinch-lightbox]');
+    if (lbEl && appState.lightbox) {
+      pinchState = {
+        mode: 'lightbox',
+        startDist: touchDist(e.touches[0], e.touches[1]),
+        startZoom: Number(appState.lightbox.zoom) || 1,
+      };
+      return;
+    }
+    const gridEl = e.target.closest('[data-pinch-grid]');
+    if (gridEl) {
+      pinchState = {
+        mode: 'grid',
+        target: gridEl.dataset.pinchGrid === 'outfits' ? 'outfits' : 'items',
+        startDist: touchDist(e.touches[0], e.touches[1]),
+      };
+    }
+  }, { passive: true });
+
+  root.addEventListener('touchmove', (e) => {
+    if (!pinchState || !e.touches || e.touches.length !== 2) return;
+    const dist = touchDist(e.touches[0], e.touches[1]);
+    if (pinchState.startDist < 20) return;
+    const ratio = dist / pinchState.startDist;
+
+    if (pinchState.mode === 'lightbox' && appState.lightbox) {
+      e.preventDefault();
+      const nextZoom = Math.max(1, Math.min(3, Number((pinchState.startZoom * ratio).toFixed(2))));
+      appState.lightbox.zoom = nextZoom;
+      const img = document.getElementById('lightbox-main-img');
+      if (img) img.style.transform = `scale(${nextZoom})`;
+      return;
+    }
+
+    if (pinchState.mode === 'grid') {
+      if (ratio >= 1.24) {
+        e.preventDefault();
+        pinchState.startDist = dist;
+        const cur = getGridColumns(pinchState.target);
+        if (setGridColumns(pinchState.target, cur - 1, false)) {
+          render();
+        }
+      } else if (ratio <= 0.80) {
+        e.preventDefault();
+        pinchState.startDist = dist;
+        const cur = getGridColumns(pinchState.target);
+        if (setGridColumns(pinchState.target, cur + 1, false)) {
+          render();
+        }
+      }
+    }
+  }, { passive: false });
+
+  root.addEventListener('touchend', (e) => {
+    if (!e.touches || e.touches.length < 2) {
+      if (pinchState?.mode === 'lightbox' && appState.lightbox) {
+        render();
+      }
+      pinchState = null;
+    }
+  }, { passive: true });
 }
 
 async function submitAiChat(queryText) {
