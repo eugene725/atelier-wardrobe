@@ -480,3 +480,60 @@ export function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
   };
 }
 
+// ---------- Outfit Inline Item Linking, Swapping & Duplication ----------
+
+export function toggleOutfitItemLink(outfit, itemId, nowIso = new Date().toISOString()) {
+  if (!outfit || !itemId) return { outfit, action: 'noop' };
+  const prev = Array.isArray(outfit.itemIds) ? outfit.itemIds : [];
+  const exists = prev.includes(itemId);
+  const nextIds = exists ? prev.filter(id => id !== itemId) : [...prev, itemId];
+  return {
+    outfit: { ...outfit, itemIds: nextIds, updatedAt: nowIso },
+    action: exists ? 'removed' : 'added',
+  };
+}
+
+export function swapOutfitItem(outfit, removeItemId, addItemId, nowIso = new Date().toISOString()) {
+  if (!outfit || !removeItemId || !addItemId || removeItemId === addItemId) {
+    return { outfit, swapped: false };
+  }
+  const prev = Array.isArray(outfit.itemIds) ? outfit.itemIds : [];
+  const nextSet = new Set();
+  const nextIds = [];
+  let replaced = false;
+  for (const id of prev) {
+    const candidate = id === removeItemId ? (replaced = true, addItemId) : id;
+    if (!nextSet.has(candidate)) {
+      nextSet.add(candidate);
+      nextIds.push(candidate);
+    }
+  }
+  if (!replaced && !nextSet.has(addItemId)) {
+    nextIds.push(addItemId);
+    replaced = true;
+  }
+  return {
+    outfit: { ...outfit, itemIds: nextIds, updatedAt: nowIso },
+    swapped: replaced,
+  };
+}
+
+export function duplicateOutfitRecord(outfit, newId, nowIso = new Date().toISOString()) {
+  if (!outfit || !newId) return null;
+  return {
+    ...outfit,
+    id: newId,
+    name: `${outfit.name || '未命名搭配'} (副本)`,
+    itemIds: [...(outfit.itemIds || [])],
+    seasons: [...(outfit.seasons || ['春', '秋'])],
+    tempRange: Array.isArray(outfit.tempRange) ? [...outfit.tempRange] : [14, 24],
+    wearCount: 0,
+    lastWorn: '',
+    imagePath: '',
+    imageDirty: Boolean(outfit.imageDataUrl),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+

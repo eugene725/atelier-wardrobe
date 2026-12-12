@@ -7771,6 +7771,63 @@ function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
   };
 }
 
+// ---------- Outfit Inline Item Linking, Swapping & Duplication ----------
+
+function toggleOutfitItemLink(outfit, itemId, nowIso = new Date().toISOString()) {
+  if (!outfit || !itemId) return { outfit, action: 'noop' };
+  const prev = Array.isArray(outfit.itemIds) ? outfit.itemIds : [];
+  const exists = prev.includes(itemId);
+  const nextIds = exists ? prev.filter(id => id !== itemId) : [...prev, itemId];
+  return {
+    outfit: { ...outfit, itemIds: nextIds, updatedAt: nowIso },
+    action: exists ? 'removed' : 'added',
+  };
+}
+
+function swapOutfitItem(outfit, removeItemId, addItemId, nowIso = new Date().toISOString()) {
+  if (!outfit || !removeItemId || !addItemId || removeItemId === addItemId) {
+    return { outfit, swapped: false };
+  }
+  const prev = Array.isArray(outfit.itemIds) ? outfit.itemIds : [];
+  const nextSet = new Set();
+  const nextIds = [];
+  let replaced = false;
+  for (const id of prev) {
+    const candidate = id === removeItemId ? (replaced = true, addItemId) : id;
+    if (!nextSet.has(candidate)) {
+      nextSet.add(candidate);
+      nextIds.push(candidate);
+    }
+  }
+  if (!replaced && !nextSet.has(addItemId)) {
+    nextIds.push(addItemId);
+    replaced = true;
+  }
+  return {
+    outfit: { ...outfit, itemIds: nextIds, updatedAt: nowIso },
+    swapped: replaced,
+  };
+}
+
+function duplicateOutfitRecord(outfit, newId, nowIso = new Date().toISOString()) {
+  if (!outfit || !newId) return null;
+  return {
+    ...outfit,
+    id: newId,
+    name: `${outfit.name || '未命名搭配'} (副本)`,
+    itemIds: [...(outfit.itemIds || [])],
+    seasons: [...(outfit.seasons || ['春', '秋'])],
+    tempRange: Array.isArray(outfit.tempRange) ? [...outfit.tempRange] : [14, 24],
+    wearCount: 0,
+    lastWorn: '',
+    imagePath: '',
+    imageDirty: Boolean(outfit.imageDataUrl),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+
 
 
 // --- app.js ---
@@ -8070,6 +8127,12 @@ const appState = {
 
   selectedItemId: null,
   selectedOutfitId: null,
+  outfitEditor: {
+    pickerOpen: false,
+    category: '全部',
+    search: '',
+    swappingItemId: '',
+  },
   confirmDeleteItemId: null,
   confirmDeleteOutfitId: null,
   outfitViewMode: {}, // outfitId -> 'look' | 'collage'
@@ -10651,11 +10714,11 @@ function renderItemDrawer() {
 
         <!-- Bidirectional Linked Outfits -->
         <div class="space-y-2 pt-2 border-t border-[var(--border)]">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-2">
             <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">关联的搭配方案 (${linkedOutfits.length})</h3>
           </div>
           ${linkedOutfits.length === 0 ? `
-            <p class="text-xs text-[var(--muted-foreground)] p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)]">这件单品还没有加入任何搭配，点击上方「AI 搭 3 套」立即为它找搭子。</p>
+            <p class="text-xs text-[var(--muted-foreground)] p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)]">这件单品还没有加入任何搭配，点击上方「AI 搭 3 套」或下方快速关联已有搭配。</p>
           ` : `
             <div class="space-y-2">
               ${linkedOutfits.map(o => `
@@ -10669,6 +10732,16 @@ function renderItemDrawer() {
               `).join('')}
             </div>
           `}
+          ${(() => {
+            const unlinkedOutfits = appState.outfits.filter(o => !(o.itemIds || []).includes(item.id));
+            if (!unlinkedOutfits.length) return '';
+            return `
+              <select class="field-input !py-1.5 text-xs" data-action="item-link-to-outfit" data-item-id="${uiEsc(item.id)}">
+                <option value="">+ 将这件单品快速关联到已有搭配…</option>
+                ${unlinkedOutfits.map(o => `<option value="${uiEsc(o.id)}">${uiEsc(o.name)}（当前 ${o.itemIds.length} 件）</option>`).join('')}
+              </select>
+            `;
+          })()}
         </div>
 
         <!-- Edit Metadata Form -->
@@ -10750,6 +10823,53 @@ function renderItemDrawer() {
   `;
 }
 
+function renderOutfitDrawerItemPickerGrid(outfit) {
+  const ed = appState.outfitEditor;
+  const q = (ed.search || '').trim().toLowerCase();
+  const cat = ed.category || '全部';
+  const linkedSet = new Set(outfit.itemIds || []);
+  const swappingId = ed.swappingItemId || '';
+
+  const filtered = appState.items.filter(it => {
+    if (cat !== '全部' && it.category !== cat) return false;
+    if (q) {
+      const hay = `${it.name} ${it.category} ${it.subCategory || ''} ${it.color?.name || ''} ${it.fabric || ''} ${it.brand || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    return `<div class="py-6 text-center text-xs text-[var(--muted-foreground)]">当前筛选条件下暂无单品</div>`;
+  }
+
+  return `
+    <div class="grid grid-cols-3 gap-2 max-h-72 overflow-y-auto pr-0.5">
+      ${filtered.map(it => {
+        const isLinked = linkedSet.has(it.id);
+        const isSwapTarget = swappingId === it.id;
+        return `
+          <button type="button" class="relative p-1.5 rounded-xl border text-left transition-all flex flex-col gap-1 ${isSwapTarget ? 'border-[var(--warning)] bg-[var(--content,var(--background))] opacity-60' : (isLinked ? 'border-[var(--primary)] bg-[var(--card)] ring-1 ring-[var(--primary)]' : 'border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)]')}" data-action="outfit-toggle-item" data-oid="${uiEsc(outfit.id)}" data-item-id="${uiEsc(it.id)}" ${isSwapTarget ? 'disabled' : ''}>
+            <div class="relative aspect-square studio-frame rounded-lg overflow-hidden flex items-center justify-center p-1">
+              <img src="${uiEsc(getItemVisualSrc(it))}" alt="${uiEsc(it.name)}" class="w-full h-full object-contain" loading="lazy" />
+              ${isLinked ? `
+                <span class="absolute top-1 right-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] leading-none">
+                  ${isSwapTarget ? '当前' : '已关联'}
+                </span>
+              ` : ''}
+            </div>
+            <div class="text-[11px] font-medium text-[var(--foreground)] truncate leading-tight">${uiEsc(it.name)}</div>
+            <div class="flex items-center gap-1 text-[10px] text-[var(--muted-foreground)] truncate">
+              <span class="w-2 h-2 rounded-full shrink-0 border border-[var(--border)]" style="background:${uiEsc(it.color?.hex || '#888')}"></span>
+              <span class="truncate">${uiEsc(it.category)} · ${uiEsc(it.color?.name || '')}</span>
+            </div>
+          </button>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
 function renderOutfitDrawer() {
   const outfit = appState.outfits.find(o => o.id === appState.selectedOutfitId);
   if (!outfit) return '';
@@ -10763,6 +10883,11 @@ function renderOutfitDrawer() {
   const hasLook = Boolean(outfit.imageDataUrl);
   const showLook = hasLook && appState.outfitViewMode[outfit.id] !== 'collage';
   const isGenerating = Boolean(appState.generatingLookIds[outfit.id]);
+  const ed = appState.outfitEditor;
+  const swapItem = ed.swappingItemId ? getItemById(ed.swappingItemId) : null;
+  const tMin = Array.isArray(outfit.tempRange) ? Number(outfit.tempRange[0]) : 14;
+  const tMax = Array.isArray(outfit.tempRange) ? Number(outfit.tempRange[1]) : 24;
+  const ratingVal = Math.max(1, Math.min(5, Number(outfit.rating) || 5));
 
   return `
     <div class="drawer-backdrop">
@@ -10813,7 +10938,7 @@ function renderOutfitDrawer() {
 
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" class="btn-primary flex-1 touch-target" data-action="wear-outfit" data-id="${uiEsc(outfit.id)}">今日穿这套 (+1 同步单品)</button>
-          <button type="button" class="btn-secondary touch-target" data-action="edit-outfit-studio" data-id="${uiEsc(outfit.id)}">工作台调单品</button>
+          <button type="button" class="btn-secondary touch-target" data-action="edit-outfit-studio" data-id="${uiEsc(outfit.id)}">进工作台精调</button>
         </div>
 
         <div class="p-3.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] space-y-2">
@@ -10836,28 +10961,82 @@ function renderOutfitDrawer() {
           ` : ''}
         </div>
 
-        <!-- Bidirectional Linked Items List -->
-        <div class="space-y-2 pt-2 border-t border-[var(--border)]">
-          <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">关联的单品构成 (${items.length})</h3>
-          <div class="space-y-2">
-            ${items.map(it => `
-              <button type="button" class="w-full text-left p-2.5 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] hover:border-[var(--primary)] flex items-center justify-between gap-3 transition-colors" data-action="open-item" data-id="${uiEsc(it.id)}">
-                <div class="flex items-center gap-2.5 min-w-0">
-                  <img src="${uiEsc(getItemVisualSrc(it))}" alt="${uiEsc(it.name)}" class="w-11 h-11 object-contain shrink-0" />
-                  <div class="min-w-0">
-                    <div class="text-xs font-semibold text-[var(--foreground)] truncate">${uiEsc(it.name)}</div>
-                    <div class="text-xs text-[var(--muted-foreground)]">${uiEsc(it.category)} · ${uiEsc(it.color?.name || '')} · 累计 ${it.wearCount || 0} 次</div>
+        <!-- Bidirectional Linked Items List + Inline Visual Item Picker -->
+        <div class="space-y-2.5 pt-2 border-t border-[var(--border)]">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">关联的单品构成 (${items.length})</h3>
+            <button type="button" class="${ed.pickerOpen ? 'btn-primary' : 'btn-secondary'} !py-1 !px-2.5 text-xs" data-action="outfit-toggle-item-picker">
+              ${ed.pickerOpen ? '收起选品面板' : '+ 关联 / 增减单品'}
+            </button>
+          </div>
+
+          ${items.length === 0 ? `
+            <div class="p-3 rounded-xl bg-[var(--content,var(--background))] border border-dashed border-[var(--border)] text-center text-xs text-[var(--muted-foreground)]">
+              当前未关联单品，点击上方「+ 关联 / 增减单品」从衣橱直接勾选。
+            </div>
+          ` : `
+            <div class="space-y-2">
+              ${items.map(it => `
+                <div class="p-2 rounded-xl bg-[var(--content,var(--background))] border ${ed.swappingItemId === it.id ? 'border-[var(--primary)] ring-1 ring-[var(--primary)]' : 'border-[var(--border)]'} flex items-center justify-between gap-2">
+                  <button type="button" class="flex items-center gap-2.5 min-w-0 flex-1 text-left" data-action="open-item" data-id="${uiEsc(it.id)}" title="查看单品详情">
+                    <img src="${uiEsc(getItemVisualSrc(it))}" alt="${uiEsc(it.name)}" class="w-11 h-11 object-contain rounded-lg studio-frame p-0.5 shrink-0" />
+                    <div class="min-w-0">
+                      <div class="text-xs font-semibold text-[var(--foreground)] truncate">${uiEsc(it.name)}</div>
+                      <div class="text-[11px] text-[var(--muted-foreground)] truncate">${uiEsc(it.category)} · ${uiEsc(it.color?.name || '')} · 累计 ${it.wearCount || 0} 次</div>
+                    </div>
+                  </button>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]" data-action="outfit-swap-slot" data-oid="${uiEsc(outfit.id)}" data-item-id="${uiEsc(it.id)}" data-cat="${uiEsc(it.category)}" title="从衣橱同品类挑选替换">
+                      替换
+                    </button>
+                    <button type="button" class="px-2 py-1 rounded-lg text-[11px] font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--error)] text-[var(--error)]" data-action="outfit-remove-item" data-oid="${uiEsc(outfit.id)}" data-item-id="${uiEsc(it.id)}" title="从此搭配中取消关联">
+                      移除
+                    </button>
                   </div>
                 </div>
-                <span class="text-xs text-[var(--link)] shrink-0">单品详情 →</span>
-              </button>
-            `).join('')}
-          </div>
+              `).join('')}
+            </div>
+          `}
+
+          ${ed.pickerOpen ? `
+            <div class="p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--primary)] space-y-2.5">
+              ${swapItem ? `
+                <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--primary)] text-xs">
+                  <span class="font-medium text-[var(--foreground)] truncate">正在替换「${uiEsc(swapItem.name)}」— 点击下方任意单品一键替换</span>
+                  <button type="button" class="text-[var(--link)] hover:underline shrink-0" data-action="outfit-cancel-swap">取消</button>
+                </div>
+              ` : `
+                <div class="text-[11px] text-[var(--muted-foreground)]">轻点下方单品即可即时关联或取消关联，AI 诊断评分与拼图同步更新：</div>
+              `}
+
+              <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                ${['全部', ...CATEGORIES].map(c => `
+                  <button type="button" class="chip-btn !py-1 !px-2.5 !text-[11px] ${(ed.category || '全部') === c ? 'is-active' : ''}" data-action="outfit-picker-cat" data-val="${uiEsc(c)}">${uiEsc(c)}</button>
+                `).join('')}
+              </div>
+
+              <div class="relative">
+                <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)] pointer-events-none">${ICONS.search}</span>
+                <input id="outfit-drawer-picker-search" type="search" value="${uiEsc(ed.search || '')}" placeholder="搜单品名称 / 颜色 / 面料..." class="field-input !pl-8 !py-1.5 text-xs" />
+              </div>
+
+              <div id="outfit-drawer-picker-grid">
+                ${renderOutfitDrawerItemPickerGrid(outfit)}
+              </div>
+            </div>
+          ` : ''}
         </div>
 
         <!-- Inline Outfit Metadata Editor -->
         <form id="edit-outfit-form" class="space-y-2.5 pt-2 border-t border-[var(--border)]" data-id="${uiEsc(outfit.id)}">
-          <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">在线编辑搭配档案</h3>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">在线编辑搭配档案</h3>
+            <div class="flex items-center gap-0.5" title="点击修改喜爱评分">
+              ${[1, 2, 3, 4, 5].map(star => `
+                <button type="button" class="text-sm leading-none px-0.5 ${star <= ratingVal ? 'text-[var(--warning)]' : 'text-[var(--border)]'}" data-action="outfit-set-rating" data-id="${uiEsc(outfit.id)}" data-val="${star}" aria-label="${star}星">★</button>
+              `).join('')}
+            </div>
+          </div>
           <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
             <span>搭配名称</span>
             <input name="name" type="text" value="${uiEsc(outfit.name)}" class="field-input text-xs" required />
@@ -10884,11 +11063,36 @@ function renderOutfitDrawer() {
               `).join('')}
             </div>
           </div>
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-1.5 text-xs text-[var(--muted-foreground)]">
+              <span>适穿气温 (°C)</span>
+              <div class="flex items-center gap-1">
+                ${[
+                  ['清凉', 22, 32],
+                  ['春秋', 14, 24],
+                  ['保暖', 4, 14],
+                ].map(([lbl, mn, mx]) => `
+                  <button type="button" class="px-2 py-0.5 rounded-md text-[11px] bg-[var(--content,var(--background))] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]" data-action="outfit-temp-preset" data-id="${uiEsc(outfit.id)}" data-min="${mn}" data-max="${mx}">${lbl} ${mn}~${mx}°</button>
+                `).join('')}
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <label class="flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]">
+                <span class="shrink-0">最低</span>
+                <input name="tempMin" type="number" min="-20" max="40" value="${tMin}" class="field-input !py-1 text-xs tabular-nums" />
+              </label>
+              <label class="flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]">
+                <span class="shrink-0">最高</span>
+                <input name="tempMax" type="number" min="-15" max="45" value="${tMax}" class="field-input !py-1 text-xs tabular-nums" />
+              </label>
+            </div>
+          </div>
           <label class="block text-xs text-[var(--muted-foreground)] space-y-1">
             <span>造型心得备注</span>
             <textarea name="notes" rows="2" class="field-input text-xs" placeholder="记录叠穿公式、配饰要点或场合反馈">${uiEsc(outfit.notes || '')}</textarea>
           </label>
-          <div class="flex items-center justify-end">
+          <div class="flex items-center justify-between gap-2 pt-1">
+            <button type="button" class="btn-secondary !py-1.5 text-xs" data-action="duplicate-outfit" data-id="${uiEsc(outfit.id)}">复制为新搭配</button>
             <button type="submit" class="btn-primary touch-target">保存搭配修改</button>
           </div>
         </form>
@@ -12106,6 +12310,9 @@ function bindEvents() {
       e.stopPropagation();
       appState.selectedItemId = null;
       appState.confirmDeleteOutfitId = null;
+      if (appState.selectedOutfitId !== btn.dataset.id) {
+        appState.outfitEditor = { pickerOpen: false, category: '全部', search: '', swappingItemId: '' };
+      }
       appState.selectedOutfitId = btn.dataset.id;
       render();
       return;
@@ -12116,6 +12323,7 @@ function bindEvents() {
       appState.selectedOutfitId = null;
       appState.confirmDeleteItemId = null;
       appState.confirmDeleteOutfitId = null;
+      appState.outfitEditor = { pickerOpen: false, category: '全部', search: '', swappingItemId: '' };
       render();
       return;
     }
@@ -12278,11 +12486,124 @@ function bindEvents() {
     if (action === 'outfit-apply-swap') {
       const outfit = appState.outfits.find(o => o.id === btn.dataset.oid);
       if (!outfit) return;
-      outfit.itemIds = outfit.itemIds.map(id => (id === btn.dataset.remove ? btn.dataset.add : id));
+      const res = swapOutfitItem(outfit, btn.dataset.remove, btn.dataset.add, touchNow());
+      if (res.swapped) {
+        Object.assign(outfit, res.outfit);
+        persistState();
+        showToast('已采纳 AI 替换建议，搭配分数已提升');
+        render();
+      }
+      return;
+    }
+    if (action === 'outfit-toggle-item-picker') {
+      appState.outfitEditor.pickerOpen = !appState.outfitEditor.pickerOpen;
+      if (!appState.outfitEditor.pickerOpen) {
+        appState.outfitEditor.swappingItemId = '';
+      }
+      render();
+      return;
+    }
+    if (action === 'outfit-picker-cat') {
+      appState.outfitEditor.category = btn.dataset.val || '全部';
+      render();
+      return;
+    }
+    if (action === 'outfit-swap-slot') {
+      const itemId = btn.dataset.itemId || '';
+      const cat = btn.dataset.cat || '全部';
+      appState.outfitEditor.pickerOpen = true;
+      appState.outfitEditor.swappingItemId = itemId;
+      appState.outfitEditor.category = CATEGORIES.includes(cat) ? cat : '全部';
+      appState.outfitEditor.search = '';
+      render();
+      return;
+    }
+    if (action === 'outfit-cancel-swap') {
+      appState.outfitEditor.swappingItemId = '';
+      render();
+      return;
+    }
+    if (action === 'outfit-remove-item') {
+      const outfit = appState.outfits.find(o => o.id === btn.dataset.oid);
+      const itemId = btn.dataset.itemId || '';
+      if (!outfit || !itemId) return;
+      if ((outfit.itemIds || []).length <= 1) {
+        showToast('搭配至少保留 1 件单品；如要替换请点「替换」按钮', 'warning');
+        return;
+      }
+      const removedItem = getItemById(itemId);
+      const res = toggleOutfitItemLink(outfit, itemId, touchNow());
+      Object.assign(outfit, res.outfit);
+      if (appState.outfitEditor.swappingItemId === itemId) {
+        appState.outfitEditor.swappingItemId = '';
+      }
+      persistState();
+      showToast(`已从搭配中移除「${removedItem?.name || '该单品'}」`);
+      render();
+      return;
+    }
+    if (action === 'outfit-toggle-item') {
+      const outfit = appState.outfits.find(o => o.id === btn.dataset.oid);
+      const itemId = btn.dataset.itemId || '';
+      if (!outfit || !itemId) return;
+      const itemObj = getItemById(itemId);
+      const now = touchNow();
+      if (appState.outfitEditor.swappingItemId) {
+        const res = swapOutfitItem(outfit, appState.outfitEditor.swappingItemId, itemId, now);
+        if (res.swapped) {
+          Object.assign(outfit, res.outfit);
+          appState.outfitEditor.swappingItemId = '';
+          persistState();
+          showToast(`已替换为「${itemObj?.name || '新单品'}」`);
+          render();
+        }
+        return;
+      }
+      if ((outfit.itemIds || []).includes(itemId) && (outfit.itemIds || []).length <= 1) {
+        showToast('搭配至少保留 1 件单品', 'warning');
+        return;
+      }
+      const res = toggleOutfitItemLink(outfit, itemId, now);
+      Object.assign(outfit, res.outfit);
+      persistState();
+      showToast(res.action === 'added' ? `已关联「${itemObj?.name || '单品'}」到此搭配` : `已取消关联「${itemObj?.name || '单品'}」`);
+      render();
+      return;
+    }
+    if (action === 'outfit-temp-preset') {
+      const outfit = appState.outfits.find(o => o.id === btn.dataset.id);
+      if (!outfit) return;
+      const mn = Number(btn.dataset.min);
+      const mx = Number(btn.dataset.max);
+      if (Number.isFinite(mn) && Number.isFinite(mx)) {
+        outfit.tempRange = [mn, mx];
+        outfit.updatedAt = touchNow();
+        persistState();
+        render();
+      }
+      return;
+    }
+    if (action === 'outfit-set-rating') {
+      const outfit = appState.outfits.find(o => o.id === btn.dataset.id);
+      if (!outfit) return;
+      outfit.rating = Math.max(1, Math.min(5, Number(btn.dataset.val) || 5));
       outfit.updatedAt = touchNow();
       persistState();
-      showToast('已采纳 AI 替换建议，搭配分数已提升');
       render();
+      return;
+    }
+    if (action === 'duplicate-outfit') {
+      const outfit = appState.outfits.find(o => o.id === btn.dataset.id);
+      if (!outfit) return;
+      const copy = duplicateOutfitRecord(outfit, uid('outfit'), touchNow());
+      if (copy) {
+        appState.outfits.unshift(copy);
+        appState.selectedOutfitId = copy.id;
+        appState.outfitEditor = { pickerOpen: true, category: '全部', search: '', swappingItemId: '' };
+        persistState();
+        showToast(`已复制搭配「${copy.name}」，可直接增减或替换单品`);
+        render();
+      }
       return;
     }
 
@@ -13010,6 +13331,13 @@ function bindEvents() {
       if (grid) grid.innerHTML = renderOutfitsGridContent();
       return;
     }
+    if (t.id === 'outfit-drawer-picker-search') {
+      appState.outfitEditor.search = t.value;
+      const outfit = appState.outfits.find(o => o.id === appState.selectedOutfitId);
+      const grid = document.getElementById('outfit-drawer-picker-grid');
+      if (outfit && grid) grid.innerHTML = renderOutfitDrawerItemPickerGrid(outfit);
+      return;
+    }
     if (t.id === 'studio-outfit-name') {
       appState.studio.name = t.value;
       return;
@@ -13244,6 +13572,19 @@ function bindEvents() {
     } else if (action === 'toggle-qr-ai') {
       appState.settingsModal.includeAiInQr = Boolean(t.checked);
       render();
+    } else if (action === 'item-link-to-outfit') {
+      const outfitId = t.value;
+      const itemId = t.dataset.itemId;
+      if (!outfitId || !itemId) return;
+      const outfit = appState.outfits.find(o => o.id === outfitId);
+      const item = getItemById(itemId);
+      if (outfit && item && !(outfit.itemIds || []).includes(itemId)) {
+        const res = toggleOutfitItemLink(outfit, itemId, touchNow());
+        Object.assign(outfit, res.outfit);
+        persistState();
+        showToast(`已将「${item.name}」关联到搭配「${outfit.name}」`);
+        render();
+      }
     }
   });
 
@@ -13283,6 +13624,13 @@ function bindEvents() {
       outfit.name = String(fd.get('name') || outfit.name).trim() || outfit.name;
       outfit.occasion = String(fd.get('occasion') || outfit.occasion);
       outfit.style = String(fd.get('style') || outfit.style);
+      const rawMin = Number(fd.get('tempMin'));
+      const rawMax = Number(fd.get('tempMax'));
+      if (Number.isFinite(rawMin) && Number.isFinite(rawMax)) {
+        const mn = Math.max(-20, Math.min(40, Math.min(rawMin, rawMax)));
+        const mx = Math.max(mn, Math.min(45, Math.max(rawMin, rawMax)));
+        outfit.tempRange = [mn, mx];
+      }
       outfit.notes = String(fd.get('notes') || '').trim();
       outfit.updatedAt = touchNow();
       persistState();

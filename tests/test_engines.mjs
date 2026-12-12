@@ -37,6 +37,9 @@ import {
   scoreGarmentDuplicate,
   findBestDuplicateItem,
   resolveUploadDraftsCommit,
+  toggleOutfitItemLink,
+  swapOutfitItem,
+  duplicateOutfitRecord,
 } from '../src/batch-ops.js';
 
 function createCanvasBuffer(w, h, bgRgb) {
@@ -1285,5 +1288,45 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Smart duplicate garment detection & Look auto-linking to existing items');
 }
 
-console.log('\nALL 28 TESTS PASSED!');
+// 29. Inline Outfit Item Link Toggle, Slot Swap & Outfit Duplication
+{
+  const ts = '2026-12-12T17:04:00.000Z';
+  const baseOutfit = {
+    id: 'out_1',
+    name: '极简都市通勤',
+    itemIds: ['it_top', 'it_bottom'],
+    seasons: ['春', '秋'],
+    tempRange: [14, 24],
+    wearCount: 5,
+    imageDataUrl: 'data:image/jpeg;base64,LOOKDATA',
+    imagePath: 'images/outfits/out_1.jpg',
+  };
+
+  const added = toggleOutfitItemLink(baseOutfit, 'it_shoes', ts);
+  assert.equal(added.action, 'added');
+  assert.deepEqual(added.outfit.itemIds, ['it_top', 'it_bottom', 'it_shoes']);
+
+  const removed = toggleOutfitItemLink(added.outfit, 'it_bottom', ts);
+  assert.equal(removed.action, 'removed');
+  assert.deepEqual(removed.outfit.itemIds, ['it_top', 'it_shoes']);
+
+  const swapped = swapOutfitItem(added.outfit, 'it_shoes', 'it_boots', ts);
+  assert.equal(swapped.swapped, true);
+  assert.deepEqual(swapped.outfit.itemIds, ['it_top', 'it_bottom', 'it_boots']);
+
+  // Swapping with an item already in outfit must not create duplicate itemIds
+  const swappedDedup = swapOutfitItem(added.outfit, 'it_shoes', 'it_top', ts);
+  assert.deepEqual(swappedDedup.outfit.itemIds, ['it_top', 'it_bottom']);
+
+  const dup = duplicateOutfitRecord(added.outfit, 'out_copy_1', ts);
+  assert.equal(dup.id, 'out_copy_1');
+  assert.equal(dup.name, '极简都市通勤 (副本)');
+  assert.equal(dup.wearCount, 0);
+  assert.equal(dup.imagePath, '', 'Cloned outfit must upload to its own image path on sync');
+  assert.equal(dup.imageDirty, true);
+  assert.deepEqual(dup.itemIds, ['it_top', 'it_bottom', 'it_shoes']);
+  console.log('PASS: Inline outfit item link toggle, slot swap & outfit duplication');
+}
+
+console.log('\nALL 29 TESTS PASSED!');
 
