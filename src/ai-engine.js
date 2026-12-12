@@ -768,65 +768,122 @@ export function simulatePurchase(wardrobe, candidate) {
 export const DEFAULT_AI_CONFIG = {
   enabled: false,
   provider: 'gemini',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-3.8-flash',
   baseUrl: '',
   apiKey: '',
 };
 
 export const GEMINI_MODEL_PRESETS = [
-  { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash（推荐 · 识图与对话均衡极速）' },
-  { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro（旗舰 · 深度穿搭与买前分析）' },
-  { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash（轻量 · 低延迟）' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash（推荐 · 免费可用 · 高精度识图）' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite（轻量极速 · 免费可用）' },
+  { id: 'gemini-4-neon', label: 'gemini-4-neon（Gemini 4 快速旗舰 · 付费层）' },
+  { id: 'gemini-4-carbon', label: 'gemini-4-carbon（Gemini 4 深度推理 · 付费层）' },
 ];
 
-function buildStylistGeminiUrl(model, apiKey, baseUrl = '') {
-  const cleanBase = (baseUrl || '').trim().replace(/\/+$/, '');
-  const root = cleanBase
-    ? (/\/v1(beta)?$/.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`)
-    : 'https://generativelanguage.googleapis.com/v1beta';
-  return `${root}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+export const LEGACY_GEMINI_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.0-flash',
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+]);
+
+function normalizeGeminiRoot(baseUrl = '') {
+  let cleanBase = (baseUrl || '').trim();
+  if (!cleanBase) return 'https://generativelanguage.googleapis.com/v1beta';
+  cleanBase = cleanBase
+    .replace(/\/+$/, '')
+    .replace(/\/(v1beta|v1)\/models(\/.*)?$/i, '/$1')
+    .replace(/\/models(\/.*)?$/i, '')
+    .replace(/\/+$/, '');
+  return /\/v1(beta)?$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`;
+}
+
+function buildStylistGeminiUrl(model, baseUrl = '') {
+  const root = normalizeGeminiRoot(baseUrl);
+  const cleanModel = String(model || 'gemini-3.8-flash').trim().replace(/^models\//i, '');
+  return `${root}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+}
+
+function extractStylistGeminiText(json) {
+  const parts = json?.candidates?.[0]?.content?.parts || [];
+  const answer = parts.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join('\n').trim();
+  return answer || parts.map(p => p?.text || '').join('\n').trim();
 }
 
 function parseAiHttpError(status, bodyText, provider) {
+  let rawMsg = '';
   try {
     const parsed = JSON.parse(bodyText);
-    const msg = parsed?.error?.message || parsed?.message || '';
-    if (status === 400 && /API key|API_KEY/i.test(msg)) return 'Gemini API Key 无效，请确认复制完整 (400)';
-    if (status === 401) return 'API Key 无效或未授权 (401)';
-    if (status === 403) return 'API Key 无权访问或所在地区/项目未启用 Gemini API (403)';
-    if (status === 404) return '模型名称不存在，请检查模型名如 gemini-2.5-flash (404)';
-    if (status === 429) return 'API 配额或速率已达上限，请稍后再试 (429)';
-    if (msg) return `${msg.slice(0, 120)} (${status})`;
+    rawMsg = parsed?.error?.message || parsed?.message || '';
   } catch {
     // ignore non-json
   }
+  const detail = rawMsg ? `（${rawMsg.slice(0, 160)}）` : '';
+  if (status === 400 && /API key|API_KEY/i.test(rawMsg)) return `Gemini API Key 无效，请确认完整复制${detail} (400)`;
+  if (status === 401) return `API Key 无效或未授权${detail} (401)`;
+  if (status === 403) return `API Key 无权访问或所在地区/项目未启用 Gemini API${detail} (403)`;
+  if (status === 404) return `模型或接口路径不存在，建议切换为 gemini-3.8-flash 并留空反代地址${detail} (404)`;
+  if (status === 429) return `API 配额或速率已达上限，请稍后再试${detail} (429)`;
+  if (rawMsg) return `${rawMsg.slice(0, 160)} (${status})`;
   return `${provider === 'gemini' ? 'Gemini' : 'AI'} 接口返回错误 (${status})`;
+}
+
+export async function listGeminiModels(apiConfig) {
+  const apiKey = (apiConfig?.apiKey || '').trim();
+  if (!apiKey) return [];
+  const root = normalizeGeminiRoot(apiConfig?.baseUrl);
+  try {
+    const res = await fetch(`${root}/models?pageSize=50`, {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const rows = Array.isArray(json?.models) ? json.models : [];
+    return rows
+      .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map(m => String(m.name || '').replace(/^models\//i, ''))
+      .filter(id => id && /^gemini-/i.test(id) && !/(embedding|tts|live|image|audio|robotics|transcribe)/i.test(id));
+  } catch {
+    return [];
+  }
 }
 
 export async function testAiConnection(apiConfig) {
   const provider = apiConfig?.provider || 'gemini';
   const apiKey = (apiConfig?.apiKey || '').trim();
-  const model = (apiConfig?.model || (provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini')).trim();
+  const model = (apiConfig?.model || (provider === 'gemini' ? 'gemini-3.8-flash' : 'gpt-4o-mini')).trim().replace(/^models\//i, '');
   if (!apiKey) {
     throw new Error('请先填写 API Key');
   }
   const startedAt = Date.now();
   if (provider === 'gemini') {
-    const url = buildStylistGeminiUrl(model, apiKey, apiConfig?.baseUrl);
+    const url = buildStylistGeminiUrl(model, apiConfig?.baseUrl);
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: '请只回复 OK' }] }],
-        generationConfig: { maxOutputTokens: 16, temperature: 0 },
+        generationConfig: { maxOutputTokens: 128 },
       }),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(parseAiHttpError(res.status, errText, 'gemini'));
+      let msg = parseAiHttpError(res.status, errText, 'gemini');
+      if (res.status === 404) {
+        const available = await listGeminiModels(apiConfig);
+        if (available.length > 0) {
+          msg += `。检测到你的 Key 可用模型：${available.slice(0, 5).join('、')}`;
+        }
+      }
+      throw new Error(msg);
     }
     const json = await res.json();
-    const reply = (json?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('').trim();
+    const reply = extractStylistGeminiText(json);
     return {
       ok: true,
       provider: 'gemini',
@@ -845,7 +902,7 @@ export async function testAiConnection(apiConfig) {
     },
     body: JSON.stringify({
       model,
-      max_tokens: 16,
+      max_tokens: 32,
       temperature: 0,
       messages: [{ role: 'user', content: '请只回复 OK' }],
     }),
@@ -936,7 +993,7 @@ export async function askStylist(query, wardrobe, outfits, apiConfig = null) {
   // Optional external LLM enrichment grounded on real wardrobe items (defaults to Google Gemini)
   if (apiConfig && apiConfig.enabled && apiConfig.apiKey) {
     const provider = apiConfig.provider || 'gemini';
-    const model = (apiConfig.model || (provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini')).trim();
+    const model = (apiConfig.model || (provider === 'gemini' ? 'gemini-3.8-flash' : 'gpt-4o-mini')).trim().replace(/^models\//i, '');
     try {
       const wardrobeSummary = wardrobe.length > 0
         ? wardrobe.slice(0, 60).map(w => `${w.name}(${w.category}/${w.subCategory || ''}/${w.color?.name || ''}/保暖${w.warmth}/风格${w.style || ''})`).join('；')
@@ -948,19 +1005,22 @@ export async function askStylist(query, wardrobe, outfits, apiConfig = null) {
       const userContext = `用户衣橱：${wardrobeSummary}${recSummary}\n本地引擎参考结论：${replyText}\n用户提问：${q}`;
 
       if (provider === 'gemini') {
-        const url = buildStylistGeminiUrl(model, apiConfig.apiKey.trim(), apiConfig.baseUrl);
+        const url = buildStylistGeminiUrl(model, apiConfig.baseUrl);
         const res = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiConfig.apiKey.trim(),
+          },
           body: JSON.stringify({
             system_instruction: { parts: [{ text: sysPrompt }] },
             contents: [{ role: 'user', parts: [{ text: userContext }] }],
-            generationConfig: { temperature: 0.6, maxOutputTokens: 512 },
+            generationConfig: { maxOutputTokens: 1024 },
           }),
         });
         if (res.ok) {
           const j = await res.json();
-          const txt = (j?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('\n').trim();
+          const txt = extractStylistGeminiText(j);
           if (txt) {
             replyText = txt;
             aiPowered = true;

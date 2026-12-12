@@ -776,12 +776,27 @@ export function buildCutoutDataUrl(displayCanvas, mask, maskW, maskH) {
   return outCanvas.toDataURL('image/png');
 }
 
-function buildVisionGeminiUrl(model, apiKey, baseUrl = '') {
-  const cleanBase = (baseUrl || '').trim().replace(/\/+$/, '');
-  const root = cleanBase
-    ? (/\/v1(beta)?$/.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`)
-    : 'https://generativelanguage.googleapis.com/v1beta';
-  return `${root}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+function buildVisionGeminiRoot(baseUrl = '') {
+  let cleanBase = (baseUrl || '').trim();
+  if (!cleanBase) return 'https://generativelanguage.googleapis.com/v1beta';
+  cleanBase = cleanBase
+    .replace(/\/+$/, '')
+    .replace(/\/(v1beta|v1)\/models(\/.*)?$/i, '/$1')
+    .replace(/\/models(\/.*)?$/i, '')
+    .replace(/\/+$/, '');
+  return /\/v1(beta)?$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`;
+}
+
+function buildVisionGeminiUrl(model, baseUrl = '') {
+  const root = buildVisionGeminiRoot(baseUrl);
+  const cleanModel = String(model || 'gemini-3.8-flash').trim().replace(/^models\//i, '');
+  return `${root}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+}
+
+function extractVisionGeminiText(json) {
+  const parts = json?.candidates?.[0]?.content?.parts || [];
+  const answer = parts.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join('\n').trim();
+  return answer || parts.map(p => p?.text || '').join('\n').trim();
 }
 
 function parseLooseJsonObject(rawText) {
@@ -800,18 +815,20 @@ function parseLooseJsonObject(rawText) {
 }
 
 function extractVisionApiError(status, bodyText) {
+  let rawMsg = '';
   try {
     const parsed = JSON.parse(bodyText);
-    const msg = parsed?.error?.message || parsed?.message || '';
-    if (status === 400 && /API key|API_KEY/i.test(msg)) return 'Gemini API Key 无效，请检查是否完整复制 (400)';
-    if (status === 401) return 'API Key 无效或未授权 (401)';
-    if (status === 403) return 'API Key 无权限或当前地区/项目未启用 Gemini API (403)';
-    if (status === 404) return '所选模型不存在或暂不可用，请切换为 gemini-2.5-flash (404)';
-    if (status === 429) return 'API 调用频率或免费额度已达上限，请稍后再试 (429)';
-    if (msg) return `${msg.slice(0, 100)} (${status})`;
+    rawMsg = parsed?.error?.message || parsed?.message || '';
   } catch {
-    // ignore parse error
+    // ignore non-json
   }
+  const detail = rawMsg ? `（${rawMsg.slice(0, 140)}）` : '';
+  if (status === 400 && /API key|API_KEY/i.test(rawMsg)) return `Gemini API Key 无效，请检查是否完整复制${detail} (400)`;
+  if (status === 401) return `API Key 无效或未授权${detail} (401)`;
+  if (status === 403) return `API Key 无权限或当前地区/项目未启用 Gemini API${detail} (403)`;
+  if (status === 404) return `模型或接口路径不存在，建议切换为 gemini-3.8-flash 并留空代理地址${detail} (404)`;
+  if (status === 429) return `API 调用频率或免费额度已达上限，请稍后再试${detail} (429)`;
+  if (rawMsg) return `${rawMsg.slice(0, 140)} (${status})`;
   return `请求失败 (HTTP ${status})`;
 }
 
@@ -836,26 +853,29 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
 文件名线索: ${fileName || '未知'}`;
 
   const provider = apiConfig.provider || 'gemini';
-  const model = (apiConfig.model || (provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini')).trim();
+  const model = (apiConfig.model || (provider === 'gemini' ? 'gemini-3.8-flash' : 'gpt-4o-mini')).trim().replace(/^models\//i, '');
   const mimeMatch = String(imageDataUrl || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
   const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
   const base64 = String(imageDataUrl || '').split(',')[1] || '';
 
   try {
     if (provider === 'gemini') {
-      const url = buildVisionGeminiUrl(model, apiConfig.apiKey.trim(), apiConfig.baseUrl);
+      const url = buildVisionGeminiUrl(model, apiConfig.baseUrl);
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiConfig.apiKey.trim(),
+        },
         body: JSON.stringify({
           contents: [{
+            role: 'user',
             parts: [
               { text: prompt },
               { inline_data: { mime_type: mimeType, data: base64 } },
             ],
           }],
           generationConfig: {
-            temperature: 0.2,
             responseMimeType: 'application/json',
           },
         }),
@@ -865,8 +885,7 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
         return { ok: false, provider, model, error: extractVisionApiError(res.status, errText) };
       }
       const json = await res.json();
-      const parts = json?.candidates?.[0]?.content?.parts || [];
-      const text = parts.map(p => p?.text || '').join('\n').trim();
+      const text = extractVisionGeminiText(json);
       const data = parseLooseJsonObject(text);
       return { ok: true, provider, model, data };
     }

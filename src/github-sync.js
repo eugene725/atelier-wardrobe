@@ -150,7 +150,7 @@ export function buildPairingUrl(syncConfig, baseHref = PUBLIC_APP_URL, apiConfig
   if (apiConfig && apiConfig.enabled && (apiConfig.apiKey || '').trim()) {
     payloadObj.a = {
       p: (apiConfig.provider || 'gemini').trim(),
-      m: (apiConfig.model || 'gemini-2.5-flash').trim(),
+      m: (apiConfig.model || 'gemini-3.8-flash').trim(),
       u: (apiConfig.baseUrl || '').trim(),
       k: (apiConfig.apiKey || '').trim(),
     };
@@ -186,7 +186,7 @@ export function consumePairingHash() {
         res.apiConfig = {
           enabled: true,
           provider: parsed.a.p || 'gemini',
-          model: parsed.a.m || 'gemini-2.5-flash',
+          model: parsed.a.m || 'gemini-3.8-flash',
           baseUrl: parsed.a.u || '',
           apiKey: parsed.a.k,
         };
