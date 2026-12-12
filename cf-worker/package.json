@@ -1,0 +1,8 @@
+{
+  "name": "atelier-look-proxy",
+  "private": true,
+  "description": "Zero-storage CORS proxy for Atelier Wardrobe AI Lookbook image generation (Tencent Hunyuan TokenHub + COS download)",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  }
+}

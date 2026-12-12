@@ -1028,5 +1028,67 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Tencent Hunyuan Hy-Image-3.5-preview TokenHub integration & QR pairing roundtrip');
 }
 
-console.log('\nALL 25 TESTS PASSED!');
+// 26. Cloudflare Worker CORS Proxy (Health, Allowlisted COS Download, TokenHub Forward & Host Blocking)
+{
+  const workerMod = await import('../cf-worker/src/index.js');
+  const worker = workerMod.default;
+  const origFetch = globalThis.fetch;
+  let lastUpstreamUrl = '';
+  let lastUpstreamAuth = '';
+
+  globalThis.fetch = async (url, opts) => {
+    lastUpstreamUrl = String(url);
+    lastUpstreamAuth = opts?.headers?.Authorization || '';
+    if (lastUpstreamUrl.includes('myqcloud.com')) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg' },
+      });
+    }
+    return new Response(JSON.stringify({ choices: [{ delta: { image: { url: 'https://demo.cos.ap-guangzhou.myqcloud.com/a.jpg' } } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    // Preflight OPTIONS
+    const optRes = await worker.fetch(new Request('https://proxy.workers.dev/v1/wand/hunyuan-image/v35-generation', { method: 'OPTIONS' }));
+    assert.equal(optRes.status, 204);
+    assert.equal(optRes.headers.get('Access-Control-Allow-Origin'), '*');
+
+    // Health check
+    const healthRes = await worker.fetch(new Request('https://proxy.workers.dev/', { method: 'GET' }));
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+
+    // Allowlisted COS image download
+    const cosUrl = 'https://aigc-output-123.cos.ap-guangzhou.myqcloud.com/look.jpg?sign=1';
+    const imgRes = await worker.fetch(new Request(`https://proxy.workers.dev/proxy-image?url=${encodeURIComponent(cosUrl)}`, { method: 'GET' }));
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.equal(lastUpstreamUrl, cosUrl);
+
+    // Non-allowlisted host must be rejected (prevents SSRF / open proxy abuse)
+    const blockedRes = await worker.fetch(new Request('https://proxy.workers.dev/proxy-image?url=https://evil.example.com/x.jpg', { method: 'GET' }));
+    assert.equal(blockedRes.status, 400);
+
+    // TokenHub API forward
+    const apiRes = await worker.fetch(new Request('https://proxy.workers.dev/v1/wand/hunyuan-image/v35-generation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sk-demo_worker_key' },
+      body: JSON.stringify({ model: 'hy-image-v3.5-preview' }),
+    }));
+    assert.equal(apiRes.status, 200);
+    assert.equal(apiRes.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.equal(lastUpstreamUrl, 'https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v35-generation');
+    assert.equal(lastUpstreamAuth, 'Bearer sk-demo_worker_key');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log('PASS: Cloudflare Worker CORS proxy health, COS allowlist, SSRF guard & TokenHub forward');
+}
+
+console.log('\nALL 26 TESTS PASSED!');
 

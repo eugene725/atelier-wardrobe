@@ -3511,11 +3511,12 @@ function renderSettingsModal() {
 
           ${isHunyuanImg ? `
             <details class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs text-[var(--muted-foreground)]">
-              <summary class="cursor-pointer font-medium text-[var(--foreground)] select-none">如遇浏览器跨域拦截（CORS），点此展开 1 分钟免费 Cloudflare Worker 转发代码</summary>
-              <div class="mt-2 space-y-2">
-                <p class="leading-relaxed">纯静态网页直连腾讯云 TokenHub 或下载 COS 临时图时，若被浏览器 CORS 安全策略拦截，可在 <a href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer" class="text-[var(--link)] hover:underline">Cloudflare Workers</a>（免费每天 10 万次）新建一个 Worker，粘贴下方代码部署，再把生成的 <code class="px-1 rounded bg-[var(--content,var(--background))]">https://xxx.workers.dev</code> 填到上方「生图反代地址」即可。</p>
-                <div class="flex justify-end">
-                  <button type="button" class="btn-secondary !py-1 !px-2.5 text-[11px]" data-action="copy-cf-worker-code">一键复制 Worker 代码</button>
+              <summary class="cursor-pointer font-medium text-[var(--foreground)] select-none">遇到浏览器跨域拦截（CORS）？一键部署免费 Cloudflare 转发站</summary>
+              <div class="mt-2 space-y-2.5">
+                <p class="leading-relaxed">腾讯云画完图返回的是 12 小时临时链接，浏览器安全策略会拦截网页直接把图抓到本地永久保存。部署一个你自己的免费 Cloudflare Worker（每天 10 万次免费，不存 Key 不存图），把生成的 <code class="px-1 rounded bg-[var(--content,var(--background))]">https://xxx.workers.dev</code> 填到上方「生图反代地址」即可永久保存超清图。</p>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/eugene725/atelier-wardrobe/tree/main/cf-worker" target="_blank" rel="noopener noreferrer" class="btn-primary !py-1.5 !px-3 text-xs">⚡ 一键部署到 Cloudflare Workers →</a>
+                  <button type="button" class="btn-secondary !py-1 !px-2.5 text-[11px]" data-action="copy-cf-worker-code">或手动复制 Worker 代码</button>
                 </div>
                 <pre class="p-2.5 rounded-lg bg-[var(--content,var(--background))] border border-[var(--border)] overflow-x-auto text-[11px] leading-relaxed text-[var(--foreground)]"><code>${uiEsc(HUNYUAN_CF_WORKER_SNIPPET)}</code></pre>
               </div>
