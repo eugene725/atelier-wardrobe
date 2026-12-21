@@ -348,6 +348,258 @@ export function findBestDuplicateItem(draft, existingItems, autoThreshold = 72) 
   return cands.length > 0 ? cands[0] : null;
 }
 
+const CLIMATE_PURE_WINTER_OUTER_RE = /(羽绒服|羽绒|棉服|棉袄|派克|羊羔毛|羊剪绒|皮草|貂|军大衣|加厚大衣|冲锋衣加绒|puffer|down|parka)/i;
+const CLIMATE_LIGHT_DOWN_RE = /(羽绒马甲|轻薄羽绒|羽绒内胆|薄羽绒)/i;
+const CLIMATE_HEAVY_COAT_RE = /(羊毛大衣|羊绒大衣|毛呢大衣|呢大衣|双面呢|大衣|厚夹克|翻毛皮|加绒外套|wool\s*coat|overcoat)/i;
+const CLIMATE_SUMMER_OUTER_RE = /(防晒衣|防晒|冰丝开衫|薄纱|雪纺开衫|亚麻薄)/i;
+const CLIMATE_SUMMER_TOP_RE = /(短袖|t恤|t-shirt|tee|polo|背心|吊带|无袖|吊带裙|短袖连衣裙|真丝吊带|汗衫)/i;
+const CLIMATE_WARM_TOP_RE = /(长袖|卫衣|毛衣|针织|高领|加绒|羊绒|羊毛|抓绒|摇粒绒|hoodie|sweater|knit)/i;
+const CLIMATE_SUMMER_BOTTOM_RE = /(短裤|五分裤|热裤|超短裙|迷你裙|shorts)/i;
+const CLIMATE_WINTER_BOTTOM_RE = /(加绒|加厚|羽绒裤|棉裤|毛呢裤|羊绒裤)/i;
+const CLIMATE_SUMMER_SHOE_RE = /(凉鞋|拖鞋|人字拖|勃肯|洞洞鞋|sandal)/i;
+const CLIMATE_WINTER_SHOE_RE = /(雪地靴|加绒靴|棉鞋|冬靴|ugg)/i;
+const CLIMATE_WINTER_ACC_RE = /(围巾|羊绒围巾|毛线帽|针织帽|冷帽|手套|耳罩|scarf|beanie|gloves)/i;
+
+function itemClimateText(it) {
+  return `${it?.subCategory || ''} ${it?.name || ''} ${it?.fabric || ''}`;
+}
+
+function isPureWinterOuter(it) {
+  if (!it || it.category !== '外套') return false;
+  const text = itemClimateText(it);
+  const w = Number(it.warmth) || 2;
+  const s = Array.isArray(it.seasons) ? it.seasons : [];
+  if (CLIMATE_LIGHT_DOWN_RE.test(text) && w <= 3) return false;
+  if (CLIMATE_PURE_WINTER_OUTER_RE.test(text)) return true;
+  if (w >= 5) return true;
+  if (s.length === 1 && s[0] === '冬') return true;
+  return false;
+}
+
+function isAutumnWinterCoat(it) {
+  if (!it || it.category !== '外套' || isPureWinterOuter(it)) return false;
+  const text = itemClimateText(it);
+  const w = Number(it.warmth) || 2;
+  const s = Array.isArray(it.seasons) ? it.seasons : [];
+  if (CLIMATE_LIGHT_DOWN_RE.test(text)) return true;
+  if (CLIMATE_HEAVY_COAT_RE.test(text) && (w >= 4 || s.includes('冬'))) return true;
+  if (w >= 4 && s.includes('冬') && !s.includes('夏')) return true;
+  return false;
+}
+
+function isSummerSheerOuter(it) {
+  if (!it || it.category !== '外套') return false;
+  const text = itemClimateText(it);
+  const w = Number(it.warmth) || 2;
+  const s = Array.isArray(it.seasons) ? it.seasons : [];
+  return (CLIMATE_SUMMER_OUTER_RE.test(text) || w <= 1) && s.includes('夏') && !s.includes('冬');
+}
+
+function isSummerSoloUpper(it) {
+  if (!it || (it.category !== '上装' && it.category !== '连衣裙')) return false;
+  const text = itemClimateText(it);
+  const w = Number(it.warmth) || 2;
+  const s = Array.isArray(it.seasons) ? it.seasons : [];
+  if (w >= 3 || CLIMATE_WARM_TOP_RE.test(text)) return false;
+  if (w <= 1 && s.includes('夏') && !s.includes('冬')) return true;
+  if (CLIMATE_SUMMER_TOP_RE.test(text) && s.includes('夏') && !s.includes('冬')) return true;
+  return false;
+}
+
+function sanitizeOutfitTempRange(range) {
+  if (!Array.isArray(range) || range.length !== 2) return null;
+  const mn = Math.round(Number(range[0]));
+  const mx = Math.round(Number(range[1]));
+  if (!Number.isFinite(mn) || !Number.isFinite(mx)) return null;
+  if (mn < -25 || mx > 45 || mn >= mx || mx - mn > 22) return null;
+  return [mn, mx];
+}
+
+export function inferOutfitClimate(items, options = {}) {
+  const seasonsOrder = Array.isArray(options.seasonsOrder) && options.seasonsOrder.length
+    ? options.seasonsOrder
+    : ['春', '夏', '秋', '冬'];
+  const list = (items || []).filter(Boolean);
+  if (list.length === 0) {
+    return { seasons: ['春', '秋'], tempRange: [14, 24] };
+  }
+
+  const outfitName = String(options.outfitName || '');
+  const outerwears = list.filter(it => it.category === '外套');
+  const nonSummerOuters = outerwears.filter(it => !isSummerSheerOuter(it));
+  const hasOuter = nonSummerOuters.length > 0;
+  const uppers = list.filter(it => it.category === '上装' || it.category === '连衣裙');
+  const bottoms = list.filter(it => it.category === '下装');
+  const shoes = list.filter(it => it.category === '鞋履');
+  const accs = list.filter(it => it.category === '配饰');
+
+  const pureWinterOuters = outerwears.filter(isPureWinterOuter);
+  const autumnWinterCoats = outerwears.filter(isAutumnWinterCoat);
+  const hasWinterAcc = accs.some(it => CLIMATE_WINTER_ACC_RE.test(itemClimateText(it)))
+    || shoes.some(it => CLIMATE_WINTER_SHOE_RE.test(itemClimateText(it)));
+  const hasWinterBottom = bottoms.some(it =>
+    CLIMATE_WINTER_BOTTOM_RE.test(itemClimateText(it))
+    || ((Number(it.warmth) || 2) >= 4 && (it.seasons || []).includes('冬') && !(it.seasons || []).includes('夏'))
+  );
+  const hasSummerBottom = bottoms.some(it => CLIMATE_SUMMER_BOTTOM_RE.test(itemClimateText(it)));
+  const hasSummerShoe = shoes.some(it => CLIMATE_SUMMER_SHOE_RE.test(itemClimateText(it)));
+  const isSoloSummer = !hasOuter
+    && uppers.length > 0
+    && uppers.every(isSummerSoloUpper)
+    && !hasWinterAcc
+    && !hasWinterBottom;
+
+  // 1. Layering-aware thermal level (upper-body anchor, never diluted by shoes/jeans)
+  const maxOuterW = nonSummerOuters.length
+    ? Math.max(...nonSummerOuters.map(it => Number(it.warmth) || 3))
+    : 0;
+  const maxUpperW = uppers.length
+    ? Math.max(...uppers.map(it => Number(it.warmth) || 2))
+    : 0;
+
+  let thermalLevel = 2;
+  if (hasOuter) {
+    const layerBonus = maxUpperW >= 4 ? 0.8 : (maxUpperW >= 3 ? 0.45 : (maxUpperW >= 2 ? 0.2 : 0));
+    thermalLevel = maxOuterW + layerBonus;
+    if (pureWinterOuters.length > 0) {
+      const maxPureW = Math.max(...pureWinterOuters.map(it => Number(it.warmth) || 4));
+      thermalLevel = Math.max(thermalLevel, maxPureW + 0.4, 4.4);
+    } else if (autumnWinterCoats.length > 0) {
+      thermalLevel = Math.max(thermalLevel, 3.8);
+    }
+    if (hasWinterAcc) thermalLevel += 0.3;
+    if (hasWinterBottom) thermalLevel += 0.25;
+  } else if (uppers.length > 0) {
+    thermalLevel = maxUpperW;
+    if (hasSummerBottom || hasSummerShoe) thermalLevel -= 0.3;
+    if (hasWinterBottom) thermalLevel += 0.35;
+    if (hasWinterAcc) thermalLevel += 0.3;
+  } else {
+    thermalLevel = list.reduce((acc, it) => acc + (Number(it.warmth) || 2), 0) / list.length;
+  }
+
+  let computedTempRange;
+  if (thermalLevel >= 5.0) computedTempRange = [-6, 6];
+  else if (thermalLevel >= 4.3) computedTempRange = [-2, 10];
+  else if (thermalLevel >= 3.6) computedTempRange = [3, 13];
+  else if (thermalLevel >= 2.8) computedTempRange = [11, 20];
+  else if (thermalLevel >= 2.0) computedTempRange = [15, 24];
+  else if (thermalLevel >= 1.4) computedTempRange = [20, 29];
+  else computedTempRange = [23, 33];
+
+  // 2. Category-weighted season scoring (outerwear & tops dominate; year-round pants/shoes don't outvote)
+  const scores = { '春': 0, '夏': 0, '秋': 0, '冬': 0 };
+  for (const it of list) {
+    const sList = Array.isArray(it.seasons) ? it.seasons.filter(s => seasonsOrder.includes(s)) : [];
+    if (sList.length === 0) continue;
+    const text = itemClimateText(it);
+    let weight = 0.5;
+    if (it.category === '外套') {
+      if (isPureWinterOuter(it)) weight = 6.0;
+      else if (isAutumnWinterCoat(it)) weight = 5.0;
+      else if (isSummerSheerOuter(it)) weight = 2.5;
+      else weight = 4.2;
+    } else if (it.category === '连衣裙') {
+      weight = 3.8;
+    } else if (it.category === '上装') {
+      weight = hasOuter ? 1.1 : 3.8;
+    } else if (it.category === '下装') {
+      if (CLIMATE_SUMMER_BOTTOM_RE.test(text) || CLIMATE_WINTER_BOTTOM_RE.test(text)) weight = 2.0;
+      else weight = sList.length >= 3 ? 0.4 : 0.9;
+    } else if (it.category === '鞋履') {
+      if (CLIMATE_SUMMER_SHOE_RE.test(text) || CLIMATE_WINTER_SHOE_RE.test(text)) weight = 1.5;
+      else weight = sList.length >= 3 ? 0.25 : 0.45;
+    } else if (it.category === '配饰') {
+      weight = CLIMATE_WINTER_ACC_RE.test(text) ? 1.5 : 0.25;
+    } else if (it.category === '包袋') {
+      weight = 0.2;
+    }
+    for (const s of sList) {
+      scores[s] = (scores[s] || 0) + weight;
+    }
+  }
+
+  if (outfitName) {
+    if (/(冬日|冬季|寒冬|暖冬|深冬|初冬)/.test(outfitName)) scores['冬'] += 1.5;
+    if (/(夏日|夏季|盛夏|清夏|初夏)/.test(outfitName)) scores['夏'] += 1.5;
+    if (/(秋日|秋季|早秋|深秋|金秋)/.test(outfitName)) scores['秋'] += 0.9;
+    if (/(春日|春季|早春)/.test(outfitName)) scores['春'] += 0.9;
+    if (/秋冬/.test(outfitName)) { scores['秋'] += 0.9; scores['冬'] += 0.9; }
+    if (/春夏/.test(outfitName)) { scores['春'] += 0.9; scores['夏'] += 0.9; }
+    if (/春秋/.test(outfitName)) { scores['春'] += 0.9; scores['秋'] += 0.9; }
+  }
+
+  const maxScore = Math.max(...seasonsOrder.map(s => scores[s] || 0));
+  let computedSeasons = maxScore > 0
+    ? seasonsOrder.filter(s => (scores[s] || 0) >= maxScore * 0.7)
+    : ['春', '秋'];
+
+  // 3. Hard physical climate guards
+  if (pureWinterOuters.length > 0) {
+    computedSeasons = ['冬'];
+  } else if (autumnWinterCoats.length > 0) {
+    const allowSpring = thermalLevel < 4.0 && autumnWinterCoats.some(c => (c.seasons || []).includes('春'));
+    computedSeasons = computedSeasons.filter(s => s === '冬' || s === '秋' || (allowSpring && s === '春'));
+    if (!computedSeasons.includes('冬') && (thermalLevel >= 4.0 || autumnWinterCoats.some(c => (c.seasons || []).includes('冬')))) {
+      computedSeasons.push('冬');
+    }
+    computedSeasons = seasonsOrder.filter(s => computedSeasons.includes(s));
+    if (computedSeasons.length === 0) computedSeasons = ['秋', '冬'];
+  } else if (isSoloSummer) {
+    const allPureSummerUpper = uppers.every(it => Array.isArray(it.seasons) && it.seasons.length === 1 && it.seasons[0] === '夏');
+    if (allPureSummerUpper) {
+      computedSeasons = ['夏'];
+    } else {
+      computedSeasons = computedSeasons.filter(s => s !== '冬');
+      if (!computedSeasons.includes('夏')) computedSeasons.push('夏');
+      computedSeasons = seasonsOrder.filter(s => computedSeasons.includes(s));
+    }
+  } else if (hasOuter && !nonSummerOuters.some(o => (o.seasons || []).includes('夏'))) {
+    computedSeasons = computedSeasons.filter(s => s !== '夏');
+    if (computedSeasons.length === 0) computedSeasons = ['春', '秋'];
+  }
+
+  // 4. Fuse optional Vision LLM outfit-level hints when physically consistent
+  const validHintSeasons = Array.isArray(options.hintSeasons)
+    ? seasonsOrder.filter(s => options.hintSeasons.includes(s))
+    : [];
+  let finalSeasons = computedSeasons;
+  if (validHintSeasons.length > 0 && validHintSeasons.length <= 3) {
+    const pureWinterOnly = pureWinterOuters.length > 0
+      && pureWinterOuters.every(it => (it.seasons || []).length === 1 && it.seasons[0] === '冬');
+    const violatesWinter = pureWinterOuters.length > 0 && (
+      !validHintSeasons.includes('冬')
+      || validHintSeasons.includes('春')
+      || validHintSeasons.includes('夏')
+      || (pureWinterOnly && validHintSeasons.length > 1)
+    );
+    const violatesSummer = isSoloSummer && (!validHintSeasons.includes('夏') || validHintSeasons.includes('冬'));
+    const violatesOuterNoSummer = hasOuter
+      && !nonSummerOuters.some(o => (o.seasons || []).includes('夏'))
+      && validHintSeasons.includes('夏');
+    if (!violatesWinter && !violatesSummer && !violatesOuterNoSummer) {
+      finalSeasons = validHintSeasons;
+    }
+  }
+
+  const validHintTemp = sanitizeOutfitTempRange(options.hintTempRange);
+  let finalTempRange = computedTempRange;
+  if (validHintTemp) {
+    const compMid = (computedTempRange[0] + computedTempRange[1]) / 2;
+    const hintMid = (validHintTemp[0] + validHintTemp[1]) / 2;
+    const violatesWinterTemp = pureWinterOuters.length > 0 && validHintTemp[1] > 14;
+    const violatesSummerTemp = isSoloSummer && validHintTemp[0] < 18;
+    if (!violatesWinterTemp && !violatesSummerTemp && Math.abs(hintMid - compMid) <= 7) {
+      finalTempRange = validHintTemp;
+    }
+  }
+
+  return {
+    seasons: finalSeasons.length ? finalSeasons : ['春', '秋'],
+    tempRange: finalTempRange,
+  };
+}
+
 export function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
   const {
     saveAsOutfit = true,
@@ -422,6 +674,8 @@ export function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
       if (!groupCommitted.has(d.sourceGroupId)) {
         groupCommitted.set(d.sourceGroupId, {
           outfitName: d.sourceOutfitName || '',
+          outfitSeasons: Array.isArray(d.sourceOutfitSeasons) ? [...d.sourceOutfitSeasons] : [],
+          outfitTempRange: Array.isArray(d.sourceOutfitTempRange) ? [...d.sourceOutfitTempRange] : null,
           sourceImageDataUrl: d.sourceImageDataUrl || '',
           items: [],
           itemIdSet: new Set(),
@@ -430,6 +684,12 @@ export function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
       const grpEntry = groupCommitted.get(d.sourceGroupId);
       if (!grpEntry.sourceImageDataUrl && d.sourceImageDataUrl) {
         grpEntry.sourceImageDataUrl = d.sourceImageDataUrl;
+      }
+      if (!grpEntry.outfitSeasons.length && Array.isArray(d.sourceOutfitSeasons) && d.sourceOutfitSeasons.length) {
+        grpEntry.outfitSeasons = [...d.sourceOutfitSeasons];
+      }
+      if (!grpEntry.outfitTempRange && Array.isArray(d.sourceOutfitTempRange) && d.sourceOutfitTempRange.length === 2) {
+        grpEntry.outfitTempRange = [...d.sourceOutfitTempRange];
       }
       if (!grpEntry.itemIdSet.has(targetItem.id)) {
         grpEntry.itemIdSet.add(targetItem.id);
@@ -443,13 +703,12 @@ export function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
   if (saveAsOutfit) {
     for (const grp of groupCommitted.values()) {
       if (grp.items.length < 2) continue;
-      const seasonCounts = {};
-      for (const it of grp.items) {
-        for (const s of (it.seasons || [])) seasonCounts[s] = (seasonCounts[s] || 0) + 1;
-      }
-      const sharedSeasons = seasonsOrder.filter(s => (seasonCounts[s] || 0) >= Math.ceil(grp.items.length * 0.5));
-      const avgWarmth = grp.items.reduce((acc, it) => acc + (it.warmth || 2), 0) / grp.items.length;
-      const tempRange = avgWarmth >= 3.5 ? [4, 14] : (avgWarmth <= 1.6 ? [22, 32] : [14, 24]);
+      const climate = inferOutfitClimate(grp.items, {
+        seasonsOrder,
+        outfitName: grp.outfitName,
+        hintSeasons: grp.outfitSeasons,
+        hintTempRange: grp.outfitTempRange,
+      });
       const primaryStyle = grp.items[0]?.style || '日常休闲';
       const primaryOcc = grp.items[0]?.occasions?.[0] || '日常通勤';
       const fallbackName = grp.items.slice(0, 2).map(it => it.subCategory || it.name).join(' × ') + '穿搭';
@@ -457,10 +716,10 @@ export function resolveUploadDraftsCommit(drafts, existingItems, options = {}) {
         id: makeOutfitId(outfitIdx++),
         name: grp.outfitName || fallbackName,
         itemIds: grp.items.map(it => it.id),
-        seasons: sharedSeasons.length ? sharedSeasons : ['春', '秋'],
+        seasons: climate.seasons,
         occasion: primaryOcc,
         style: primaryStyle,
-        tempRange,
+        tempRange: climate.tempRange,
         rating: 5,
         wearCount: 0,
         lastWorn: '',

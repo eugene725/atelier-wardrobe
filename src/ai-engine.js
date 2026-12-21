@@ -301,16 +301,78 @@ export function scoreOutfit(items, context = {}) {
 }
 
 function deriveSeasonsFromItems(items, temperature) {
-  const counts = { '春': 0, '夏': 0, '秋': 0, '冬': 0 };
-  const coreItems = items.filter(i => ['外套', '上装', '下装', '连衣裙'].includes(i.category));
-  const target = coreItems.length ? coreItems : items;
-  for (const item of target) {
-    for (const s of (item.seasons || [])) {
-      if (counts[s] !== undefined) counts[s]++;
+  const seasonsOrder = ['春', '夏', '秋', '冬'];
+  const list = (items || []).filter(Boolean);
+  if (list.length === 0) {
+    if (temperature <= 10) return ['冬'];
+    if (temperature >= 25) return ['夏'];
+    return ['春', '秋'];
+  }
+
+  const pureWinterRe = /(羽绒服|羽绒|棉服|棉袄|派克|羊羔毛|羊剪绒|皮草|貂|军大衣|加厚大衣)/i;
+  const lightDownRe = /(羽绒马甲|轻薄羽绒|羽绒内胆|薄羽绒)/i;
+  const summerOuterRe = /(防晒衣|防晒|冰丝开衫|薄纱|雪纺开衫)/i;
+  const isPureWinter = (it) => {
+    if (it.category !== '外套') return false;
+    const txt = `${it.subCategory || ''} ${it.name || ''} ${it.fabric || ''}`;
+    const w = Number(it.warmth) || 2;
+    const s = Array.isArray(it.seasons) ? it.seasons : [];
+    if (lightDownRe.test(txt) && w <= 3) return false;
+    return pureWinterRe.test(txt) || w >= 5 || (s.length === 1 && s[0] === '冬');
+  };
+  const isSheerSummerOuter = (it) => {
+    if (it.category !== '外套') return false;
+    const txt = `${it.subCategory || ''} ${it.name || ''}`;
+    const w = Number(it.warmth) || 2;
+    const s = Array.isArray(it.seasons) ? it.seasons : [];
+    return (summerOuterRe.test(txt) || w <= 1) && s.includes('夏') && !s.includes('冬');
+  };
+
+  const outerwears = list.filter(i => i.category === '外套');
+  const nonSummerOuters = outerwears.filter(i => !isSheerSummerOuter(i));
+  const hasOuter = nonSummerOuters.length > 0;
+  if (outerwears.some(isPureWinter)) {
+    return ['冬'];
+  }
+
+  const scores = { '春': 0, '夏': 0, '秋': 0, '冬': 0 };
+  for (const item of list) {
+    const sList = Array.isArray(item.seasons) ? item.seasons.filter(s => seasonsOrder.includes(s)) : [];
+    if (!sList.length) continue;
+    let weight = 0.4;
+    if (item.category === '外套') {
+      weight = isSheerSummerOuter(item) ? 2.5 : ((Number(item.warmth) || 2) >= 4 ? 5.0 : 4.2);
+    } else if (item.category === '连衣裙') {
+      weight = 3.8;
+    } else if (item.category === '上装') {
+      weight = hasOuter ? 1.1 : 3.8;
+    } else if (item.category === '下装') {
+      weight = sList.length >= 3 ? 0.4 : 0.9;
+    } else if (item.category === '鞋履') {
+      weight = sList.length >= 3 ? 0.25 : 0.45;
+    }
+    for (const s of sList) {
+      scores[s] += weight;
     }
   }
-  const threshold = Math.max(1, Math.ceil(target.length * 0.5));
-  let matched = Object.entries(counts).filter(([, c]) => c >= threshold).map(([s]) => s);
+
+  if (Number.isFinite(temperature)) {
+    if (temperature <= 9) scores['冬'] += 1.5;
+    else if (temperature >= 26) scores['夏'] += 1.5;
+  }
+
+  const maxScore = Math.max(...seasonsOrder.map(s => scores[s]));
+  let matched = maxScore > 0
+    ? seasonsOrder.filter(s => scores[s] >= maxScore * 0.7)
+    : [];
+
+  if (hasOuter && !nonSummerOuters.some(o => (o.seasons || []).includes('夏'))) {
+    matched = matched.filter(s => s !== '夏');
+  }
+  if (!hasOuter && temperature >= 25) {
+    matched = matched.filter(s => s !== '冬');
+  }
+
   if (matched.length === 0) {
     if (temperature <= 10) matched = ['冬'];
     else if (temperature >= 25) matched = ['夏'];

@@ -36,6 +36,7 @@ import {
   batchUpdateOutfitsMetadata,
   scoreGarmentDuplicate,
   findBestDuplicateItem,
+  inferOutfitClimate,
   resolveUploadDraftsCommit,
   toggleOutfitItemLink,
   swapOutfitItem,
@@ -1328,5 +1329,165 @@ console.log('\n--- Running QR, Notion & Cloud Merge Engine Tests ---');
   console.log('PASS: Inline outfit item link toggle, slot swap & outfit duplication');
 }
 
-console.log('\nALL 29 TESTS PASSED!');
+// 30. Smart Outfit Season & Temperature Inference (Puffer/Summer/Cardigan Anchors + Vision LLM Hints)
+{
+  const existing = [
+    {
+      id: 'ex_jeans',
+      name: '深灰色宽松直筒牛仔裤',
+      category: '下装',
+      subCategory: '牛仔裤',
+      seasons: ['春', '秋'],
+      warmth: 3,
+      style: '日常休闲',
+    },
+    {
+      id: 'ex_shoes',
+      name: '黑色皮鞋（针织夹克搭配）',
+      category: '鞋履',
+      subCategory: '皮鞋',
+      seasons: ['秋'],
+      warmth: 2,
+      style: '极简通勤',
+    },
+  ];
+
+  // Exact real-world regression: Down jacket + reused autumn jeans + reused autumn leather shoes
+  const pufferDrafts = [
+    {
+      name: '米白色拼接立领羽绒服',
+      category: '外套',
+      subCategory: '羽绒服',
+      seasons: ['冬'],
+      warmth: 4,
+      fabric: '聚酯纤维',
+      style: '日常休闲',
+      sourceGroupId: 'grp_puffer',
+      sourceOutfitName: '冬日浅色羽绒服牛仔裤休闲穿搭',
+      sourceImageDataUrl: 'data:image/jpeg;base64,PUFFERLOOK',
+      linkedExistingItemId: '',
+    },
+    {
+      name: '深灰色宽松直筒牛仔裤',
+      category: '下装',
+      subCategory: '牛仔裤',
+      seasons: ['春', '秋'],
+      warmth: 3,
+      sourceGroupId: 'grp_puffer',
+      sourceOutfitName: '冬日浅色羽绒服牛仔裤休闲穿搭',
+      sourceImageDataUrl: 'data:image/jpeg;base64,PUFFERLOOK',
+      linkedExistingItemId: 'ex_jeans',
+    },
+    {
+      name: '黑色皮鞋',
+      category: '鞋履',
+      subCategory: '皮鞋',
+      seasons: ['秋'],
+      warmth: 2,
+      sourceGroupId: 'grp_puffer',
+      sourceOutfitName: '冬日浅色羽绒服牛仔裤休闲穿搭',
+      sourceImageDataUrl: 'data:image/jpeg;base64,PUFFERLOOK',
+      linkedExistingItemId: 'ex_shoes',
+    },
+  ];
+
+  const committedPuffer = resolveUploadDraftsCommit(pufferDrafts, existing, {
+    saveAsOutfit: true,
+    makeItemId: (i) => `p_item_${i}`,
+    makeOutfitId: (i) => `p_outfit_${i}`,
+  });
+  assert.equal(committedPuffer.createdOutfits.length, 1);
+  assert.deepEqual(committedPuffer.createdOutfits[0].seasons, ['冬'], 'Down jacket outfit must be classified as winter even when jeans & shoes are tagged autumn');
+  assert.deepEqual(committedPuffer.createdOutfits[0].tempRange, [-2, 10], 'Down jacket outfit tempRange must reflect winter cold, not 14~24C');
+
+  // Physical guard must reject erroneous autumn hint on a down jacket outfit
+  const guardedPuffer = inferOutfitClimate(
+    [pufferDrafts[0], existing[0], existing[1]],
+    { hintSeasons: ['秋'], hintTempRange: [15, 24] }
+  );
+  assert.deepEqual(guardedPuffer.seasons, ['冬']);
+  assert.ok(guardedPuffer.tempRange[1] <= 12, 'Guard must reject warm hintTempRange on down jacket');
+
+  // Heavy down jacket + thick sweater layering -> colder winter tempRange
+  const layeredWinter = inferOutfitClimate([
+    { name: '黑色长款羽绒服', category: '外套', subCategory: '羽绒服', seasons: ['冬'], warmth: 5 },
+    { name: '羊绒高领毛衣', category: '上装', subCategory: '毛衣', seasons: ['秋', '冬'], warmth: 4 },
+    { name: '深灰牛仔裤', category: '下装', subCategory: '牛仔裤', seasons: ['春', '秋'], warmth: 3 },
+  ]);
+  assert.deepEqual(layeredWinter.seasons, ['冬']);
+  assert.deepEqual(layeredWinter.tempRange, [-6, 6]);
+
+  // Solo short-sleeve T-shirt + 4-season jeans + 4-season sneakers -> summer only (never winter/autumn)
+  const summerLook = inferOutfitClimate([
+    { name: '藏青短袖T恤', category: '上装', subCategory: 'T恤', seasons: ['夏'], warmth: 1 },
+    { name: '浅蓝直筒牛仔裤', category: '下装', subCategory: '牛仔裤', seasons: ['春', '夏', '秋', '冬'], warmth: 2 },
+    { name: '白色板鞋', category: '鞋履', subCategory: '板鞋', seasons: ['春', '夏', '秋', '冬'], warmth: 2 },
+  ]);
+  assert.deepEqual(summerLook.seasons, ['夏']);
+  assert.deepEqual(summerLook.tempRange, [23, 33]);
+
+  // Spring/autumn knit cardigan + tee + 3-season jeans + 4-season sneakers -> ['春', '秋'] only
+  const cardiganLook = inferOutfitClimate([
+    { name: '米白针织开衫', category: '外套', subCategory: '针织开衫', seasons: ['春', '秋'], warmth: 3 },
+    { name: '白色圆领T恤', category: '上装', subCategory: 'T恤', seasons: ['春', '夏', '秋'], warmth: 1 },
+    { name: '直筒牛仔裤', category: '下装', subCategory: '牛仔裤', seasons: ['春', '秋', '冬'], warmth: 3 },
+    { name: '白色运动鞋', category: '鞋履', subCategory: '运动鞋', seasons: ['春', '夏', '秋', '冬'], warmth: 2 },
+  ]);
+  assert.deepEqual(cardiganLook.seasons, ['春', '秋']);
+  assert.deepEqual(cardiganLook.tempRange, [11, 20]);
+
+  // Light down vest + hoodie -> ['秋', '冬'] and cool tempRange
+  const lightVestLook = inferOutfitClimate([
+    { name: '黑色轻薄羽绒马甲', category: '外套', subCategory: '羽绒马甲', seasons: ['秋', '冬'], warmth: 3 },
+    { name: '连帽卫衣', category: '上装', subCategory: '卫衣', seasons: ['春', '秋'], warmth: 3 },
+    { name: '休闲裤', category: '下装', subCategory: '休闲裤', seasons: ['春', '秋'], warmth: 2 },
+  ]);
+  assert.deepEqual(lightVestLook.seasons, ['秋', '冬']);
+  assert.deepEqual(lightVestLook.tempRange, [3, 13]);
+
+  // Vision LLM outfitSeasons & outfitTempRange normalization + heavy winter garment guard
+  const llmNorm = normalizeVisionLLMOutput({
+    sceneType: 'outfit',
+    outfitName: '冬日羽绒服日常穿搭',
+    outfitSeasons: ['冬'],
+    outfitTempRange: [-4, 8],
+    items: [
+      {
+        name: '米白立领羽绒服',
+        category: '外套',
+        subCategory: '羽绒服',
+        seasons: ['秋', '冬'],
+        warmth: 3,
+        box_2d: [120, 220, 560, 780],
+      },
+      {
+        name: '深灰牛仔裤',
+        category: '下装',
+        subCategory: '牛仔裤',
+        seasons: ['春', '秋'],
+        warmth: 3,
+        box_2d: [540, 260, 920, 720],
+      },
+    ],
+  });
+  assert.deepEqual(llmNorm.outfitSeasons, ['冬']);
+  assert.deepEqual(llmNorm.outfitTempRange, [-4, 8]);
+  assert.equal(llmNorm.items[0].warmth, 4, 'Heavy down jacket warmth should be guarded to at least 4');
+  assert.deepEqual(llmNorm.items[0].seasons, ['冬'], 'Heavy down jacket item season should be guarded to winter');
+
+  // AI smart outfit recommendation with down jacket + autumn jeans/shoes at 5C must derive ['冬']
+  const miniWardrobe = [
+    { id: 'w_puffer', name: '米白羽绒服', category: '外套', subCategory: '羽绒服', seasons: ['冬'], warmth: 4, color: { name: '米白', hex: '#E5DEC9', family: '中性色', tone: 'warm' }, style: '日常休闲', occasions: ['日常通勤'], silhouette: 'regular' },
+    { id: 'w_tee', name: '白色打底衫', category: '上装', subCategory: 'T恤', seasons: ['春', '秋'], warmth: 2, color: { name: '象牙白', hex: '#F3EFE7', family: '中性色', tone: 'neutral' }, style: '日常休闲', occasions: ['日常通勤'], silhouette: 'regular' },
+    { id: 'w_jeans', name: '深灰牛仔裤', category: '下装', subCategory: '牛仔裤', seasons: ['春', '秋'], warmth: 3, color: { name: '深灰', hex: '#4A4D52', family: '中性色', tone: 'neutral' }, style: '日常休闲', occasions: ['日常通勤'], silhouette: 'regular' },
+    { id: 'w_shoes', name: '黑色皮鞋', category: '鞋履', subCategory: '皮鞋', seasons: ['秋'], warmth: 2, color: { name: '炭黑', hex: '#26272B', family: '中性色', tone: 'neutral' }, style: '日常休闲', occasions: ['日常通勤'], silhouette: 'regular' },
+  ];
+  const smartWinter = generateSmartOutfits(miniWardrobe, { temperature: 5, occasion: '日常通勤', mustIncludeItemId: 'w_puffer' });
+  assert.ok(smartWinter.length > 0);
+  assert.deepEqual(smartWinter[0].seasons, ['冬'], 'Smart winter recommendation with down jacket must derive winter season');
+
+  console.log('PASS: Smart outfit season & temperature inference (puffer/summer/cardigan anchors & Vision LLM hints)');
+}
+
+console.log('\nALL 30 TESTS PASSED!');
 

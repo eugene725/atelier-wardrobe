@@ -1723,8 +1723,8 @@ function normalizeVisionItem(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const category = VALID_CATEGORIES.includes(raw.category) ? raw.category : '';
   if (!category) return null;
-  const seasons = Array.isArray(raw.seasons)
-    ? raw.seasons.filter(s => VALID_SEASONS.includes(s))
+  let seasons = Array.isArray(raw.seasons)
+    ? VALID_SEASONS.filter(s => raw.seasons.includes(s))
     : [];
   const occasions = Array.isArray(raw.occasions)
     ? raw.occasions.filter(o => VALID_OCCASIONS.includes(o))
@@ -1734,17 +1734,28 @@ function normalizeVisionItem(raw) {
     : '';
   const box2d = normalizeBox2d(raw.box_2d || raw.box2d || raw.bbox);
   const warmthNum = Number(raw.warmth);
+  const name = String(raw.name || '').trim();
+  const subCategory = String(raw.subCategory || '').trim() || category;
+  const fabric = String(raw.fabric || '').trim();
+  let warmth = Number.isFinite(warmthNum) && warmthNum >= 1 && warmthNum <= 5 ? Math.round(warmthNum) : 2;
+
+  // Guard heavy winter outerwear against accidental low warmth or missing '冬'
+  const itemDesc = `${subCategory} ${name} ${fabric}`;
+  if (category === '外套' && /(羽绒服|羽绒|棉服|棉袄|派克|羊羔毛|羊剪绒|皮草|貂|军大衣)/i.test(itemDesc) && !/(羽绒马甲|轻薄羽绒|羽绒内胆|薄羽绒)/i.test(itemDesc)) {
+    warmth = Math.max(warmth, 4);
+    seasons = ['冬'];
+  }
 
   return {
-    name: String(raw.name || '').trim(),
+    name,
     category,
-    subCategory: String(raw.subCategory || '').trim() || category,
+    subCategory,
     seasons: seasons.length > 0 ? seasons : ['春', '秋'],
     colorName: String(raw.colorName || '').trim(),
     colorHex,
     pattern: VALID_PATTERNS.includes(raw.pattern) ? raw.pattern : '纯色',
-    fabric: String(raw.fabric || '').trim(),
-    warmth: Number.isFinite(warmthNum) && warmthNum >= 1 && warmthNum <= 5 ? Math.round(warmthNum) : 2,
+    fabric,
+    warmth,
     silhouette: VALID_SILHOUETTES.includes(raw.silhouette) ? raw.silhouette : 'regular',
     style: VALID_STYLES.includes(raw.style) ? raw.style : '日常休闲',
     occasions: occasions.length > 0 ? occasions : ['日常通勤', '周末漫步'],
@@ -1753,11 +1764,22 @@ function normalizeVisionItem(raw) {
   };
 }
 
+function normalizeVisionTempRange(rawRange) {
+  if (!Array.isArray(rawRange) || rawRange.length !== 2) return null;
+  const mn = Math.round(Number(rawRange[0]));
+  const mx = Math.round(Number(rawRange[1]));
+  if (!Number.isFinite(mn) || !Number.isFinite(mx)) return null;
+  if (mn < -25 || mx > 45 || mn >= mx || mx - mn > 22) return null;
+  return [mn, mx];
+}
+
 export function normalizeVisionLLMOutput(parsed) {
-  if (!parsed) return { sceneType: 'flatlay', outfitName: '', items: [] };
+  if (!parsed) return { sceneType: 'flatlay', outfitName: '', outfitSeasons: [], outfitTempRange: null, items: [] };
   let rawItems = [];
   let sceneType = 'flatlay';
   let outfitName = '';
+  let outfitSeasons = [];
+  let outfitTempRange = null;
 
   if (Array.isArray(parsed)) {
     rawItems = parsed;
@@ -1769,6 +1791,10 @@ export function normalizeVisionLLMOutput(parsed) {
         ? parsed.sceneType
         : (rawItems.length > 1 ? 'outfit' : 'flatlay');
       outfitName = String(parsed.outfitName || '').trim();
+      if (Array.isArray(parsed.outfitSeasons)) {
+        outfitSeasons = VALID_SEASONS.filter(s => parsed.outfitSeasons.includes(s));
+      }
+      outfitTempRange = normalizeVisionTempRange(parsed.outfitTempRange);
     } else if (parsed.category) {
       // Legacy single-item JSON format compatibility
       rawItems = [parsed];
@@ -1803,6 +1829,8 @@ export function normalizeVisionLLMOutput(parsed) {
   return {
     sceneType,
     outfitName,
+    outfitSeasons,
+    outfitTempRange,
     items: normalized.slice(0, 8),
   };
 }
@@ -1832,6 +1860,8 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
 {
   "sceneType": "outfit|flatlay|complex",
   "outfitName": "穿搭简名(单件平铺留空)",
+  "outfitSeasons": ["春","夏","秋","冬"中整套穿搭核心适穿季节，1-2个，单件平铺留空数组],
+  "outfitTempRange": [最低适穿温度整数, 最高适穿温度整数],
   "items": [{
     "name": "简短中文单品名(如藏蓝圆领短袖T恤)",
     "category": "外套|上装|下装|连衣裙|鞋履|包袋|配饰",
@@ -1854,6 +1884,7 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
 2. 左右两只鞋合为1项鞋履，box_2d框住整双鞋。
 3. 忽略手机/水杯/一次性纸袋/塑料袋/背景杂物/镜中远景反射影。
 4. box_2d为0-1000整数[ymin,xmin,ymax,xmax]，紧贴该单品外沿。
+5. 整套穿搭的 outfitSeasons 与 outfitTempRange 由最厚的核心外套/上装决定（如羽绒服/棉服/厚大衣必须为["冬"]且低温如[-2,10]，无外套单穿短袖T恤必须为["夏"]如[23,32]），不要被四季通用的牛仔裤/鞋子拉偏。
 文件名:${fileName || ''}`;
 
   const provider = apiConfig.provider || 'gemini';
@@ -1898,6 +1929,8 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
         model,
         sceneType: normalized.sceneType,
         outfitName: normalized.outfitName,
+        outfitSeasons: normalized.outfitSeasons,
+        outfitTempRange: normalized.outfitTempRange,
         items: normalized.items,
         data: normalized.items[0] || parsed,
       };
@@ -1936,6 +1969,8 @@ export async function analyzeWithVisionLLM(imageDataUrl, fileName, apiConfig) {
       model,
       sceneType: normalized.sceneType,
       outfitName: normalized.outfitName,
+      outfitSeasons: normalized.outfitSeasons,
+      outfitTempRange: normalized.outfitTempRange,
       items: normalized.items,
       data: normalized.items[0] || parsed,
     };
@@ -2117,6 +2152,8 @@ export async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfi
         items: results,
         sceneType: llmRes.sceneType || (isMulti ? 'outfit' : 'flatlay'),
         outfitName: llmRes.outfitName || '',
+        outfitSeasons: Array.isArray(llmRes.outfitSeasons) ? llmRes.outfitSeasons : [],
+        outfitTempRange: Array.isArray(llmRes.outfitTempRange) ? llmRes.outfitTempRange : null,
         sourceImageDataUrl,
         engineLabel: `${providerLabel} · 超清单品裁切`,
         llmError: '',
@@ -2151,6 +2188,8 @@ export async function recognizeImageItems(fileOrDataUrl, fileName = '', apiConfi
       items: [singleItem],
       sceneType: cvResult.cutoutReliable ? 'flatlay' : 'complex',
       outfitName: '',
+      outfitSeasons: [],
+      outfitTempRange: null,
       sourceImageDataUrl: displayUrl,
       engineLabel: '内置像素视觉引擎',
       llmError: llmRes && !llmRes.ok ? llmRes.error : '',
@@ -2169,6 +2208,8 @@ export async function recognizeImageFile(fileOrDataUrl, fileName = '', apiConfig
     items: res.items,
     sceneType: res.sceneType,
     outfitName: res.outfitName,
+    outfitSeasons: res.outfitSeasons,
+    outfitTempRange: res.outfitTempRange,
     sourceImageDataUrl: res.sourceImageDataUrl,
     elapsedMs: res.elapsedMs,
   };

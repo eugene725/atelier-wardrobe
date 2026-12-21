@@ -13,6 +13,7 @@ import {
   batchUpdateOutfitsMetadata,
   findDuplicateItemCandidates,
   findBestDuplicateItem,
+  inferOutfitClimate,
   resolveUploadDraftsCommit,
   toggleOutfitItemLink,
   swapOutfitItem,
@@ -1454,6 +1455,8 @@ async function handleIncomingFiles(fileList) {
           sourceGroupSize: detectedItems.length,
           sourceIndex: i + 1,
           sourceOutfitName: res.outfitName || '',
+          sourceOutfitSeasons: Array.isArray(res.outfitSeasons) ? res.outfitSeasons : [],
+          sourceOutfitTempRange: Array.isArray(res.outfitTempRange) ? res.outfitTempRange : null,
           sourceImageDataUrl: sourceLookUrl,
           ...rec,
           brand: '',
@@ -1504,6 +1507,8 @@ async function handleSamplePresetRecognize(presetKey) {
         sourceGroupSize: res.items.length,
         sourceIndex: i + 1,
         sourceOutfitName: res.outfitName || '',
+        sourceOutfitSeasons: Array.isArray(res.outfitSeasons) ? res.outfitSeasons : [],
+        sourceOutfitTempRange: Array.isArray(res.outfitTempRange) ? res.outfitTempRange : null,
         sourceImageDataUrl: sourceLookUrl,
         ...rec,
         brand: 'Atelier Sample',
@@ -3380,14 +3385,25 @@ function renderUploadModal() {
             ${u.drafts.length > 0 ? (() => {
               const groupCounts = {};
               const groupLookThumbs = {};
+              const groupItemsMap = {};
+              const groupMetaMap = {};
               let reusedDraftCount = 0;
               let newDraftCount = 0;
               for (const dr of u.drafts) {
-                const hasValidLink = Boolean(dr.linkedExistingItemId && getItemById(dr.linkedExistingItemId));
-                if (hasValidLink) reusedDraftCount++;
+                const linkedTarget = dr.linkedExistingItemId ? getItemById(dr.linkedExistingItemId) : null;
+                if (linkedTarget) reusedDraftCount++;
                 else newDraftCount++;
                 if (dr.sourceGroupId) {
                   groupCounts[dr.sourceGroupId] = (groupCounts[dr.sourceGroupId] || 0) + 1;
+                  if (!groupItemsMap[dr.sourceGroupId]) groupItemsMap[dr.sourceGroupId] = [];
+                  groupItemsMap[dr.sourceGroupId].push(linkedTarget || dr);
+                  if (!groupMetaMap[dr.sourceGroupId]) {
+                    groupMetaMap[dr.sourceGroupId] = {
+                      outfitName: dr.sourceOutfitName || '',
+                      hintSeasons: Array.isArray(dr.sourceOutfitSeasons) ? dr.sourceOutfitSeasons : [],
+                      hintTempRange: Array.isArray(dr.sourceOutfitTempRange) ? dr.sourceOutfitTempRange : null,
+                    };
+                  }
                   if (dr.sourceImageDataUrl && !groupLookThumbs[dr.sourceGroupId]) {
                     groupLookThumbs[dr.sourceGroupId] = dr.sourceImageDataUrl;
                   }
@@ -3396,6 +3412,16 @@ function renderUploadModal() {
               const multiGroupIds = Object.entries(groupCounts).filter(([, c]) => c >= 2).map(([gid]) => gid);
               const multiOutfitGroupCount = multiGroupIds.length;
               const previewLookUrl = multiGroupIds.map(gid => groupLookThumbs[gid]).find(Boolean) || '';
+              const previewClimateLabels = multiGroupIds.map(gid => {
+                const meta = groupMetaMap[gid] || {};
+                const cl = inferOutfitClimate(groupItemsMap[gid] || [], {
+                  seasonsOrder: SEASONS,
+                  outfitName: meta.outfitName,
+                  hintSeasons: meta.hintSeasons,
+                  hintTempRange: meta.hintTempRange,
+                });
+                return `${cl.seasons.join('·')} ${cl.tempRange[0]}~${cl.tempRange[1]}°C`;
+              });
               const commitBtnText = (() => {
                 if (reusedDraftCount > 0 && newDraftCount > 0) {
                   return `确认：新建 ${newDraftCount} 件 · 复用 ${reusedDraftCount} 件${multiOutfitGroupCount > 0 && u.saveAsOutfit ? ' · 关联 Look' : ''}`;
@@ -3547,8 +3573,11 @@ function renderUploadModal() {
                   <label class="flex items-center gap-3 p-3 rounded-xl bg-[var(--content,var(--background))] border border-[var(--border)] text-xs text-[var(--foreground)] cursor-pointer">
                     <input type="checkbox" ${u.saveAsOutfit ? 'checked' : ''} class="accent-[var(--primary)] shrink-0" data-action="toggle-upload-save-outfit" />
                     ${previewLookUrl ? `<img src="${uiEsc(previewLookUrl)}" alt="搭配 Look 原图" class="w-10 h-12 rounded-lg object-cover border border-[var(--border)] shrink-0" />` : ''}
-                    <div class="min-w-0">
-                      <div class="font-medium">同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</div>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5 font-medium">
+                        <span>同时将同图拆出的单品自动关联并保存为 ${multiOutfitGroupCount} 套搭配</span>
+                        ${previewClimateLabels.length ? `<span class="px-1.5 py-0.5 rounded-md bg-[var(--card)] border border-[var(--border)] text-[11px] text-[var(--primary)] font-semibold">${uiEsc(previewClimateLabels.join(' / '))}</span>` : ''}
+                      </div>
                       <div class="text-[11px] text-[var(--muted-foreground)] mt-0.5">${reusedDraftCount > 0 ? `已复用的 ${reusedDraftCount} 件已有单品也会一并关联进该 Look 搭配，不重复建档` : (previewLookUrl ? '自动关联上传原图作为搭配 Look 效果图（最高 4K 超清）' : '自动关联拆出的单品建档')}</div>
                     </div>
                   </label>
@@ -5330,6 +5359,14 @@ function bindEvents() {
       if (d) {
         d.category = btn.dataset.val;
         d.linkedExistingItemId = '';
+        if (d.sourceGroupId) {
+          appState.uploadModal.drafts.forEach(dr => {
+            if (dr.sourceGroupId === d.sourceGroupId) {
+              dr.sourceOutfitSeasons = [];
+              dr.sourceOutfitTempRange = null;
+            }
+          });
+        }
         attachDuplicateHintsToDraft(d);
         render();
       }
@@ -5362,6 +5399,14 @@ function bindEvents() {
         if (set.has(s) && set.size > 1) set.delete(s);
         else set.add(s);
         d.seasons = SEASONS.filter(x => set.has(x));
+        if (d.sourceGroupId) {
+          appState.uploadModal.drafts.forEach(dr => {
+            if (dr.sourceGroupId === d.sourceGroupId) {
+              dr.sourceOutfitSeasons = [];
+              dr.sourceOutfitTempRange = null;
+            }
+          });
+        }
         render();
       }
       return;
@@ -5712,6 +5757,14 @@ function bindEvents() {
       if (d) {
         d.category = t.value;
         d.linkedExistingItemId = '';
+        if (d.sourceGroupId) {
+          appState.uploadModal.drafts.forEach(dr => {
+            if (dr.sourceGroupId === d.sourceGroupId) {
+              dr.sourceOutfitSeasons = [];
+              dr.sourceOutfitTempRange = null;
+            }
+          });
+        }
         attachDuplicateHintsToDraft(d);
         render();
       }
@@ -5727,7 +5780,18 @@ function bindEvents() {
       if (d) { d.style = t.value; }
     } else if (action === 'draft-warmth') {
       const d = appState.uploadModal.drafts[Number(t.dataset.idx)];
-      if (d) { d.warmth = Math.max(1, Math.min(5, Number(t.value) || 2)); }
+      if (d) {
+        d.warmth = Math.max(1, Math.min(5, Number(t.value) || 2));
+        if (d.sourceGroupId) {
+          appState.uploadModal.drafts.forEach(dr => {
+            if (dr.sourceGroupId === d.sourceGroupId) {
+              dr.sourceOutfitSeasons = [];
+              dr.sourceOutfitTempRange = null;
+            }
+          });
+        }
+        render();
+      }
     } else if (action === 'toggle-upload-save-outfit') {
       appState.uploadModal.saveAsOutfit = Boolean(t.checked);
     } else if (action === 'ai-provider-change') {
